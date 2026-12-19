@@ -1,118 +1,44 @@
-# PequeRoku — Landing
+# PequeRoku landing page
 
-This directory contains PequeRoku’s public landing site. It is a static site with no build step, designed to be served by Nginx alongside the rest of the platform.
+Nginx serves the files in `source/landing/page` directly. There is no build step.
+The landing, terms and privacy pages share `styles.css` and `main.js`.
 
-- Location: source/landing
-- Source: source/landing/page/*
-- Tooling: Biome for lint/format (no bundler)
-- Integration: served together with the Dashboard (frontend), Web Service (Django), and VM Service (FastAPI) via Docker Compose + Nginx
+## Preview
 
-## How Nginx serves this folder
+From `source/landing`, run the following command and open http://127.0.0.1:8291/.
 
-The file source/nginx/default.conf maps this folder to public root:
+```sh
+python3 -m http.server 8291 --bind 127.0.0.1 --directory page
+```
 
-- Landing routes:
-  - / → index.html under /usr/share/nginx/landing (mounted from source/landing/page)
-  - /terms → terms.html
-  - /privacy → privacy.html
-  - Any direct asset under / is served from /usr/share/nginx/landing if present
-- Dashboard (frontend):
-  - /dashboard/ → index.html (mounted from source/front)
-  - /dashboard/ide/ → ide.html
-- Backend static:
-  - /static/ → /usr/share/nginx/static (mounted from source/web_service/staticfiles)
-- Proxies to Django:
-  - /api/, /media/, /admin/
-- WebSockets:
-  - /ws/ → proxied to Django/Channels with Upgrade headers
+Use `/privacy.html` and `/terms.html` in the static preview. The full stack adds
+`/privacy` and `/terms`, proxies `/dashboard/` to the React app and routes API
+and MCP requests. See `source/nginx/default.conf` for the full routing rules.
 
-In docker-compose.yaml, the Nginx container mounts:
+The default theme is dark. The switch saves an explicit choice in local storage.
+Use `?theme=light` or `?theme=dark` for previews without changing the saved choice.
+Use `?motion=off` to disable transitions and smooth scrolling.
 
-- ./landing/page:/usr/share/nginx/landing:ro (this landing)
-- ./front/page:/usr/share/nginx/html:ro (dashboard)
-- ./web_service/staticfiles:/usr/share/nginx/static:ro (Django static)
+## Assets
 
-The landing’s “Get Started” button points to /dashboard/ (served by source/front).
+- `utils/ide.webp` is a screenshot of the React IDE in mock mode with a Node.js
+  example open. Capture a new one from the app when the editor UI changes.
+- `utils/features.png` contains four 24 × 24 icons in a horizontal strip.
+- Manrope and the Tabler icon sprite are served locally. Their licenses are in
+  `page/utils`.
+- The demo uses `editor.webp` as a poster. Keep the WebM and MP4 sources in sync
+  when replacing the recording. Playback starts on request.
+- The GitHub link works even if the optional star count request fails.
 
-## Directory structure (landing)
+## Checks
 
-- page/index.html — Home (hero with typing terminal, demo video, why/agents/self-host/compare/help sections)
-- page/privacy.html — Privacy policy
-- page/terms.html — Terms of service
-- page/styles.css — "Phosphor terminal" design system (dark-first; light = paper terminal); also styles terms/privacy
-- page/main.js — Interactions (theme toggle, tabs, copy-to-clipboard, responsive menu, hero typing, GitHub stars)
-- page/favicon.svg — Site icon
-- page/utils/ — Auxiliary assets (e.g., demo.mp4)
-- package.json — Biome scripts (lint/format/check/fix)
-- biome.json, .biomeignore — Biome configuration
+Run `npm ci` and `npm run ci` from `source/landing` for Biome. Run `npm run fix`
+to apply safe fixes. HTML formatting is disabled in `biome.json`.
 
-No bundler: assets are loaded directly by the browser.
+For UI changes, check the following in both themes at desktop and phone widths.
 
-## Local development
-
-Option A — Run the full stack with Docker Compose (recommended)
-
-1) From source/:
-   - docker compose up -d
-2) Open:
-   - Landing: http://localhost/
-   - Dashboard: http://localhost/dashboard/
-3) Edit files under source/landing/page/* and refresh the browser.
-
-Option B — Preview the landing as static files only
-
-- Open source/landing/page/index.html directly in your browser.
-- Note: links like /dashboard/ and backend proxies only work behind Nginx/Compose.
-
-## Biome commands
-
-From source/landing/package.json:
-
-- Install: npm ci
-- Lint: npm run lint
-- Format: npm run format
-- Check (lint + format): npm run check
-- Fix (autofix): npm run fix
-
-Note: Biome covers JS/JSON; HTML/CSS may not be formatted automatically.
-
-## Routes and navigation
-
-- Header CTA → GitHub repo (with live star count); “Dashboard” nav link → /dashboard/
-- Hero/self-host CTAs → GitHub repo and wiki; “Get assistance” → hectorpulido.net
-- “Pretty” paths without .html (e.g., /terms, /privacy) are mapped in default.conf using exact location rules.
-- URL params for previews/tests: `?theme=dark|light` forces a theme; `?motion=off` disables typing/reveal animations.
-
-## Customization
-
-- Branding: update logo/emoji and name in page/index.html.
-- SEO/Head: update <title> and <meta name="description"> in page/*.html.
-- Theme/colors: adjust CSS variables in page/styles.css; theme toggle logic is in page/main.js.
-- Media: replace page/utils/demo.mp4 with your own demo if desired.
-
-## Adding new pages
-
-1) Create a new .html file under page/ (e.g., pricing.html).
-2) Link it in the header or relevant sections.
-3) If you want a route without “.html” (e.g., /pricing), add a rule to source/nginx/default.conf:
-
-    location = /pricing {
-      root /usr/share/nginx/landing;
-      try_files /pricing.html =404;
-    }
-
-4) Reload Nginx if you changed the config (in Compose: recreate the service or run nginx -s reload inside the container).
-
-## Troubleshooting
-
-- 404 at /: ensure ./landing/page is mounted to /usr/share/nginx/landing and index.html exists.
-- CSS/JS not applied: verify <link>/<script> paths and that Nginx serves / from /usr/share/nginx/landing.
-- “Get Started” broken: confirm /dashboard/ is mapped in default.conf and the Nginx container depends on the web (Django) service.
-- Video not loading: check page/utils/demo.mp4 exists and that the browser supports MP4.
-- WebSockets failing: confirm location /ws/ has proper Upgrade/Connection headers and points to Django.
-
-## Security and best practices
-
-- This landing is static; it does not process user data.
-- In production, serve via HTTPS and add common security headers at Nginx (CSP, HSTS, etc.).
-- Keep assets lean (optimize images/videos) for good performance and Core Web Vitals.
+- Open and dismiss the mobile menu with the keyboard. Follow a section link.
+- Play and pause the demo. Check the setup commands and all three integration
+  examples, including keyboard tab selection and clipboard fallback.
+- Check the terms and privacy pages and verify the header does not obscure
+  anchor targets.

@@ -5,28 +5,31 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Privacy Policy — PequeRoku</title>
     <meta name="description" content="PequeRoku Privacy Policy" />
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/iconoir-icons/iconoir@latest/css/iconoir.css">
-    <link rel="stylesheet" href="/styles.css">
-    <link rel="icon" href="favicon.svg" type="image/x-icon">
+    <link rel="stylesheet" href="/styles.css?v=4">
+    <link rel="icon" href="favicon.svg" type="image/svg+xml">
   </head>
   <body>
     <!-- Header -->
     <header class="site-header">
       <div class="container header-inner">
-        <a href="/" class="brand" aria-label="PequeRoku home">
+        <a href="/" class="brand">
           <span class="logo" aria-hidden="true">ʕ•ᴥ•ʔ</span>
           <span class="name"><span>Peque</span><strong>Roku</strong></span>
         </a>
+        <button type="button" class="menu-toggle" id="navMenuToggle" aria-label="Menu" aria-controls="primaryNav" aria-expanded="false">
+          <svg aria-hidden="true"><use href="/utils/icons.svg#menu-2"/></svg>
+          <svg aria-hidden="true"><use href="/utils/icons.svg#x"/></svg>
+        </button>
         <nav id="primaryNav" class="main-nav" aria-label="Primary">
           <a href="/#features">Features</a>
           <a href="https://github.com/HectorPulido/pequeroku/wiki" target="_blank" rel="noopener">Docs</a>
-          <a href="https://github.com/HectorPulido/pequeroku" target="_blank" rel="noopener"><i class="iconoir-github" aria-hidden="true"></i> GitHub</a>
+          <a href="https://github.com/HectorPulido/pequeroku" target="_blank" rel="noopener"><svg aria-hidden="true"><use href="/utils/icons.svg#brand-github"/></svg> GitHub</a>
         </nav>
-        <div class="row header-actions" style="gap:10px;">
-          <button class="menu-toggle" id="navMenuToggle" aria-label="Open Menu" aria-controls="primaryNav" aria-expanded="false" title="Menu">
-            <i class="iconoir-menu" aria-hidden="true"></i>
+        <div class="header-actions">
+          <button type="button" class="theme-toggle" id="themeToggle" aria-label="Change theme">
+            <svg aria-hidden="true"><use href="/utils/icons.svg#sun"/></svg>
+            <svg aria-hidden="true"><use href="/utils/icons.svg#moon"/></svg>
           </button>
-          <button class="theme-toggle" id="themeToggle" aria-label="Change Theme" title="Change Theme">🌗</button>
           <a class="btn primary" href="/dashboard/">Get Started</a>
         </div>
       </div>
@@ -65,13 +68,7 @@
               Our website is intentionally minimal: we do not collect personal information or analytics beyond what is strictly necessary to operate the site and our open-source project presence.
             </p>
             <div class="callout note">
-              <div style="
-                  display: flex;
-                  justify-content: space-around;
-                  font-size: x-large;
-              ">
-                  <i class="iconoir-shield" aria-hidden="true"></i>
-              </div>
+              <svg aria-hidden="true"><use href="/utils/icons.svg#shield"/></svg>
 
               <div>
                 <strong>Self-hosted by design.</strong> If you deploy PequeRoku yourself, you control the infrastructure and any telemetry. The software does not include built-in tracking.
@@ -169,6 +166,6 @@
       </div>
     </footer>
 
-    <script src="/main.js"></script>
+    <script src="/main.js?v=4"></script>
   </body>
 </html>
