@@ -19,6 +19,9 @@ WORKDIR /usr/share/nginx/html
 
 ENV NODE_ENV=production
 COPY --from=build /app/dist ./
+# Vite preserves the permissions of files copied from public/. A restrictive
+# checkout must still produce static assets readable by nginx workers.
+RUN chmod -R u=rwX,go=rX /usr/share/nginx/html
 COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
 
 EXPOSE 80
