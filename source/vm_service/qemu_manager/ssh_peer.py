@@ -39,21 +39,30 @@ def verify_ssh_peer(sock: socket.socket, pidfile: str) -> None:
         if (server_ip, client_ip) != ("127.0.0.1", "127.0.0.1"):
             raise ValueError("SSH connection is outside loopback")
 
+        # Decorated bound method. Pyrefly infers an unbound callable.
+        # pyrefly: ignore [missing-argument]
         uid = process.uids().effective
         if uid == os.geteuid():
             owns_socket = _owns_socket(pid, server_port, client_port)
         else:
             # Docker root typically lacks CAP_SYS_PTRACE and cannot inspect
             # another UID's procfs file descriptors. Read them as the QEMU user.
+            from isolation import child_env, matches_vm
+
+            if not matches_vm(pid, pidfile):
+                raise ValueError("Unexpected QEMU owner or process group")
+
             owns_socket = (
                 subprocess.run(
                     [
                         sys.executable,
+                        "-I",
                         __file__,
                         str(pid),
                         str(server_port),
                         str(client_port),
                     ],
+                    env=child_env(),
                     user=uid,
                     group=process.gids().effective,
                     extra_groups=[],

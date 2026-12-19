@@ -25,7 +25,7 @@ services:
     cap_add:
       - NET_ADMIN
     networks:
-      - pequeroku-net
+      - vm-control
     depends_on:
       - redis
     restart: unless-stopped
@@ -59,6 +59,7 @@ services:
       HTTP_PORT: ${HTTP_PORT:-80}
     networks:
       - pequeroku-net
+      - vm-control
     depends_on:
       - db
       - redis
@@ -126,7 +127,7 @@ services:
   redis:
     image: redis:7-alpine
     networks:
-      - pequeroku-net
+      - vm-control
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -137,5 +138,6 @@ services:
     restart: unless-stopped
 
 networks:
+  vm-control:
   pequeroku-net:
     external: false

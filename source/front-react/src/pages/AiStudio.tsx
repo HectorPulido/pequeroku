@@ -9,6 +9,7 @@ import Header from "@/components/Header";
 import ResizablePanel from "@/components/ide/ResizablePanel";
 import BrowserDock from "@/components/preview/BrowserDock";
 import { useAiChatSession } from "@/hooks/useAiChatSession";
+import { preferences } from "@/lib/preferences";
 import { fetchListeningPorts } from "@/services/ide/actions";
 
 const MissingContainer: React.FC<{ showHeader: boolean }> = ({ showHeader }) => (
@@ -29,7 +30,7 @@ const MissingContainer: React.FC<{ showHeader: boolean }> = ({ showHeader }) => 
 
 const readPanelState = (key: string, fallback: boolean): boolean => {
 	if (typeof window === "undefined") return fallback;
-	const stored = window.localStorage.getItem(key);
+	const stored = preferences.getItem(key);
 	if (stored === "open") return true;
 	if (stored === "collapsed") return false;
 	return fallback;
@@ -86,6 +87,8 @@ const AiStudioLayout: React.FC<{ containerId: string; showHeader: boolean }> = (
 		usesLeft,
 		conversationTitles,
 		isSending,
+		cancelTurn,
+		ready,
 		conversations,
 		currentConversation,
 		newConversation,
@@ -112,21 +115,21 @@ const AiStudioLayout: React.FC<{ containerId: string; showHeader: boolean }> = (
 	// never after they toggle it manually this session.
 	const [hasDetectedPorts, setHasDetectedPorts] = useState(false);
 	const allowAutoOpenRef = useRef(
-		typeof window === "undefined" ||
-			window.localStorage.getItem(`ai:${containerId}:right`) === null,
+		typeof window === "undefined" || preferences.getItem(`ai:${containerId}:right`) === null,
 	);
 	const navigate = useNavigate();
 
 	// Mirror of the IDE's "Open AI studio" button, going the other way. Preserve
 	// the embedded mode (showHeader=false) so the chrome stays hidden in the IDE.
 	const openIde = useCallback(() => {
+		if (isSending && !window.confirm("Leave AI studio and interrupt this turn?")) return;
 		const suffix = showHeader ? "" : "&showHeader=1";
 		navigate(`/ide?containerId=${containerId}${suffix}`);
-	}, [containerId, navigate, showHeader]);
+	}, [containerId, navigate, showHeader, isSending]);
 
 	const persistPanel = useCallback((key: string, open: boolean) => {
 		if (typeof window === "undefined") return;
-		window.localStorage.setItem(key, open ? "open" : "collapsed");
+		preferences.setItem(key, open ? "open" : "collapsed");
 	}, []);
 
 	const toggleLeft = useCallback(
@@ -153,19 +156,21 @@ const AiStudioLayout: React.FC<{ containerId: string; showHeader: boolean }> = (
 	useEffect(() => {
 		if (rightOpen || connectionState !== "connected") return;
 		let cancelled = false;
+		let timer: number | undefined;
 		const scan = async () => {
 			try {
 				const ports = await fetchListeningPorts(containerId);
-				if (!cancelled && ports.length > 0) setHasDetectedPorts(true);
+				if (!cancelled) setHasDetectedPorts(ports.length > 0);
 			} catch {
-				/* ignore: container may not be ready yet */
+				/* The VM may still be starting. */
+			} finally {
+				if (!cancelled) timer = window.setTimeout(scan, 10000);
 			}
 		};
 		void scan();
-		const timer = window.setInterval(scan, 10_000);
 		return () => {
 			cancelled = true;
-			window.clearInterval(timer);
+			window.clearTimeout(timer);
 		};
 	}, [rightOpen, connectionState, containerId]);
 
@@ -191,11 +196,14 @@ const AiStudioLayout: React.FC<{ containerId: string; showHeader: boolean }> = (
 						isCollapsed={false}
 					>
 						<CommandsPanel
+							disabled={!ready}
 							onNewChat={newConversation}
 							onCollapse={() => toggleLeft(false)}
 							onReconnect={reconnect}
 							onSwitchConversation={switchConversation}
-							onDeleteConversation={deleteConversation}
+							onDeleteConversation={(id) => {
+								if (window.confirm("Delete this conversation?")) deleteConversation(id);
+							}}
 							conversations={conversations}
 							currentConversation={currentConversation}
 							connectionState={connectionState}
@@ -260,6 +268,8 @@ const AiStudioLayout: React.FC<{ containerId: string; showHeader: boolean }> = (
 					<div className="border-t border-gray-800 bg-[#0B1220] px-4 py-3">
 						<div className="mx-auto max-w-3xl">
 							<ChatComposer
+								isSending={isSending}
+								onStop={cancelTurn}
 								value={input}
 								onChange={setInput}
 								onSubmit={handleSend}
@@ -291,7 +301,7 @@ const AiStudio: React.FC = () => {
 		return <MissingContainer showHeader={shouldShowHeader} />;
 	}
 
-	return <AiStudioLayout containerId={rawId} showHeader={shouldShowHeader} />;
+	return <AiStudioLayout key={rawId} containerId={rawId} showHeader={shouldShowHeader} />;
 };
 
 export default AiStudio;

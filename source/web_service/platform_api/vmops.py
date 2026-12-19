@@ -11,8 +11,8 @@ from dataclasses import asdict
 
 import requests
 
-from vm_manager import orchestration
-from vm_manager.vm_client import VMAction, VMEnsure, VMFile, VMUploadFiles
+from vm_manager import lifecycle, orchestration
+from vm_manager.vm_client import VMFile, VMUploadFiles
 
 from .errors import APIError
 
@@ -148,40 +148,14 @@ def listening_ports(container) -> list[dict]:
         return []
 
 
-def ensure_record(container) -> None:
-    """Rebuild the node's VM record from our specs if it lost it (idempotent)."""
-    if not container.container_id:
-        return
-    try:
-        _svc(container).ensure_vm(
-            str(container.container_id),
-            VMEnsure(
-                vcpus=int(container.vcpus),
-                mem_mib=int(container.memory_mb),
-                disk_gib=int(container.disk_gib),
-            ),
-        )
-    except Exception:
-        pass
-
-
 def action(container, action_name: str) -> None:
-    vm_action = _ACTION_MAP[action_name]
-    if action_name == "start":
-        ensure_record(container)
     try:
-        _svc(container).action_vm(
-            str(container.container_id),
-            VMAction(action=vm_action, cleanup_disks=False),
-        )
-    except requests.RequestException as e:
-        raise _upstream(e)
+        lifecycle.power(container, _svc(container), _ACTION_MAP[action_name])
+    except orchestration.NoNodeAvailable:
+        raise APIError("node_unavailable", "Node unavailable, busy or full")
+    except requests.RequestException as exc:
+        raise _upstream(exc) from exc
 
 
-def destroy(container) -> None:
-    try:
-        _svc(container).delete_vm(str(container.container_id))
-    except Exception:
-        # Best-effort: drop the row regardless; the reaper/reconciler cleans leaks.
-        pass
-    container.delete()
+def destroy(container) -> bool:
+    return lifecycle.destroy(container, _svc(container))

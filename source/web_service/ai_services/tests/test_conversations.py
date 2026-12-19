@@ -39,6 +39,10 @@ class FakeService:
 
     def execute_sh(self, vm_id, command):
         self.execced.append(command)
+        if command.startswith("tmp="):
+            tmp, dest = [v.split("=", 1)[1] for v in command.splitlines()[:2]]
+            self.files[dest] = self.files.pop(tmp)
+            return {"ok": True, "stdout": "saved", "exit_code": 0}
         return {"ok": True, "stdout": "", "stderr": ""}
 
 
@@ -120,21 +124,25 @@ def test_delete_conversation_runs_rm(monkeypatch, container):
 # --------------------------------------------------------------------------- #
 # error handling: a failing VM never propagates (best-effort, degrade quietly)
 # --------------------------------------------------------------------------- #
-def test_read_json_swallows_vm_error(monkeypatch, container):
+def test_snapshot_rejects_vm_error_but_read_only_api_tolerates_it(
+    monkeypatch, container
+):
     _patch(monkeypatch, RaisingService())
-    assert convo.read_json(container, "/app/.pequenin/x.json") is None
+    with pytest.raises(convo.StorageError):
+        convo.load_snapshot(container, 1)
     assert convo.read_conversation(container, 1) == []
 
 
-def test_read_json_swallows_bad_json(monkeypatch, container):
-    _patch(monkeypatch, FakeService(files={"/app/.pequenin/x.json": "{not json"}))
-    assert convo.read_json(container, "/app/.pequenin/x.json") is None
+def test_snapshot_rejects_bad_json(monkeypatch, container):
+    _patch(monkeypatch, FakeService(files={convo.memory_path(1): "{not json"}))
+    with pytest.raises(convo.StorageError):
+        convo.load_snapshot(container, 1)
 
 
-def test_write_json_swallows_vm_error(monkeypatch, container):
+def test_write_signals_vm_error(monkeypatch, container):
     _patch(monkeypatch, RaisingService())
-    # must not raise even though upload blows up
-    convo.write_conversation(container, 1, [{"role": "user", "content": "hi"}])
+    with pytest.raises(convo.StorageError):
+        convo.write_conversation(container, 1, [{"role": "user", "content": "hi"}])
 
 
 def test_list_conversation_ids_swallows_vm_error(monkeypatch, container):

@@ -350,9 +350,9 @@ def test_http_client_initialize_list_and_call():
     notif_ok = FakeResponse(
         json_body={"id": None, "result": {}}
     )  # for notifications/initialized
-    listed = FakeResponse(json_body={"id": 3, "result": {"tools": [{"name": "t1"}]}})
+    listed = FakeResponse(json_body={"id": 2, "result": {"tools": [{"name": "t1"}]}})
     called = FakeResponse(
-        json_body={"id": 4, "result": {"content": [{"type": "text", "text": "done"}]}}
+        json_body={"id": 3, "result": {"content": [{"type": "text", "text": "done"}]}}
     )
     c = _client_with([init, notif_ok, listed, called])
     c.initialize()
@@ -478,3 +478,27 @@ def test_discover_mcp_tools_enforces_cap(monkeypatch):
     monkeypatch.setattr(mcp, "McpHttpClient", _ManyClient)
     tools = mcp.discover_mcp_tools(make_config({"found": True, "content": "{}"}))
     assert len(tools) == 2  # capped
+
+
+def test_paged_tools_stop_on_repeated_cursor():
+    c = _client_with(
+        [
+            FakeResponse(
+                json_body={
+                    "id": i,
+                    "result": {"tools": [{"name": str(i)}], "nextCursor": "cursor"},
+                }
+            )
+            for i in (1, 2)
+        ]
+    )
+    assert c.list_tools() == [{"name": "1"}, {"name": "2"}]
+    assert c._session.posts[-1]["json"]["params"] == {"cursor": "cursor"}
+
+
+def test_mismatched_responses_are_not_used():
+    c = _client_with([FakeResponse(json_body={"id": 2, "result": "another request"})])
+    with pytest.raises(mcp.McpError, match="mismatched"):
+        c._rpc("ping", {})
+    resp = FakeResponse(sse_lines=[b'data: {"id":2,"result":"other"}'])
+    assert c._read_sse(resp, 1) is None

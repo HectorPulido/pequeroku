@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 from types import GeneratorType
-from typing import Iterator
+from typing import Generator, TypeVar
 
 from .config import Config
 from .context import build_system
@@ -41,6 +41,8 @@ from .prompts import MAX_STEPS_PROMPT
 from .session import Session
 from .tools import ToolContext, tools_for
 from .tools.base import truncate
+
+Result = TypeVar("Result")
 
 
 class Agent:
@@ -78,24 +80,30 @@ class Agent:
     # ------------------------------------------------------------------ #
     # the loop  (generator: yields events, returns the final text)
     # ------------------------------------------------------------------ #
-    def run(self) -> Iterator[Event]:
+    def run(self) -> Generator[Event, None, str]:
+        self.session.sanitize()
+        system = build_system(self.config, self.agent_type)
+        schemas = [t.schema for t in self.tools]
         step = 0
         while True:
             step += 1
             last_step = step >= self.config.max_steps
 
             # 1) assemble context: system + the session's (repaired) history
-            self.session.sanitize()  # safety net: we never send a broken history
-            system = build_system(self.config, self.agent_type)
+            if self.config.check_vm_request and not self.config.check_vm_request():
+                return ""
             messages = [{"role": "system", "content": system}, *self.session.messages]
-            tools_schema = None if last_step else [t.schema for t in self.tools]
+            tools_schema = None if last_step else schemas
             if last_step:
                 # on the last step we forbid tools and force a summary
                 messages.append({"role": "system", "content": MAX_STEPS_PROMPT})
 
             # 2) one model step (streaming): we forward its text events
             msg = yield from self._forward(self.llm.stream(messages, tools_schema))
-            self.session.add_assistant(msg["content"], msg["tool_calls"])
+            # The last step cannot execute calls, even if a provider ignores tool_choice.
+            self.session.add_assistant(
+                msg["content"], [] if last_step else msg["tool_calls"]
+            )
 
             # token count for this step (includes the subagents', which emit their
             # own Usage that bubbles up through the same stream)
@@ -123,21 +131,7 @@ class Agent:
             #    if the user hits Ctrl-C midway; otherwise the history becomes
             #    invalid and the API rejects everything that follows (an
             #    assistant.tool_calls with no answer). This is opencode's cleanup().
-            interrupted = False
-            for tc in msg["tool_calls"]:
-                if interrupted:
-                    self.session.add_tool_result(
-                        tc["id"], "Tool skipped: the turn was aborted."
-                    )
-                    continue
-                try:
-                    output = yield from self._execute(tc)
-                except KeyboardInterrupt:
-                    output = "Tool execution aborted by the user (Ctrl-C)."
-                    yield Error(message="(interrupted)", depth=self.depth)
-                    interrupted = True
-                self.session.add_tool_result(tc["id"], output)
-
+            interrupted = yield from self._run_calls(msg["tool_calls"])
             self.session.save()
             if interrupted:
                 break
@@ -147,31 +141,46 @@ class Agent:
     # ------------------------------------------------------------------ #
     # forwarding a child generator, sealing the depth
     # ------------------------------------------------------------------ #
-    def _forward(self, gen: Iterator[Event]):
+    def _forward(
+        self, gen: Generator[Event, None, Result]
+    ) -> Generator[Event, None, Result]:
         """Forward the events of a child generator (LLM, tool), stamping our
         ``depth`` on the ones that don't have it yet, and return its final value.
 
         Events that already come from a subagent carry their own ``depth`` (not
         ``None``) and pass through untouched: they are not flattened.
         """
-        while True:
-            try:
-                event = next(gen)
-            except StopIteration as stop:
-                return stop.value
-            if event.depth is None:
-                event.depth = self.depth
-            yield event
+        try:
+            while True:
+                try:
+                    event = next(gen)
+                except StopIteration as stop:
+                    result = stop.value
+                    break
+                if event.depth is None:
+                    event.depth = self.depth
+                yield event
+
+        finally:
+            close = getattr(gen, "close", None)
+            if close:
+                close()
+        return result
 
     # ------------------------------------------------------------------ #
     # running a tool-call  (generator: yields events, returns output)
     # ------------------------------------------------------------------ #
-    def _execute(self, tc: dict) -> Iterator[Event]:
+    def _execute(self, tc: dict) -> Generator[Event, None, str]:
         name = tc["name"]
         try:
             args = json.loads(tc["arguments"] or "{}")
-        except json.JSONDecodeError as e:
-            return f"Error: invalid JSON arguments ({e}). Rewrite the input."
+            if not isinstance(args, dict):
+                raise ValueError("expected a JSON object")
+        except (ValueError, TypeError, RecursionError):
+            output = "Error: invalid JSON arguments. Supply a JSON object."
+            yield ToolCallStarted(name=name, args={}, depth=self.depth)
+            yield ToolResult(name=name, output=output, depth=self.depth)
+            return output
 
         yield ToolCallStarted(name=name, args=args, depth=self.depth)
         tool = self.tool_map.get(name)
@@ -195,19 +204,43 @@ class Agent:
                 output = result
         except Exception as e:  # no tool should ever bring the loop down
             output = f"Error: {e}"
-        output = truncate(output)
+        output = truncate(str(output))
         yield ToolResult(name=name, output=output, depth=self.depth)
         return output
 
     # ------------------------------------------------------------------ #
     # subagents: a child session with its own loop (isolation)
     # ------------------------------------------------------------------ #
-    def spawn_subagent(self, agent_type: str, prompt: str) -> Iterator[Event]:
+    def spawn_subagent(
+        self, agent_type: str, prompt: str
+    ) -> Generator[Event, None, str]:
         """Generator: spawn a subagent, forward its events (at a deeper level) and
         return its final report."""
         yield SubagentStarted(agent_type=agent_type, prompt=prompt, depth=self.depth)
         sub = Agent(self.config, self.llm, agent_type=agent_type, depth=self.depth + 1)
         sub.session.add_user(prompt)
-        result = yield from sub.run()
+        try:
+            result = yield from sub.run()
+        except Exception:
+            result = "The subagent could not complete the task."
+            yield Error(message=result, depth=self.depth + 1)
         yield SubagentFinished(agent_type=agent_type, depth=self.depth)
         return result or "(the subagent returned no text)"
+
+    def _run_calls(self, calls):
+        interrupted = False
+        for tc in calls:
+            if interrupted:
+                self.session.add_tool_result(
+                    tc["id"], "Tool skipped: the turn was aborted."
+                )
+                continue
+            try:
+                output = yield from self._execute(tc)
+            except KeyboardInterrupt:
+                output = "Tool execution aborted by the user (Ctrl-C)."
+                yield Error(message="(interrupted)", depth=self.depth)
+                interrupted = True
+            self.session.add_tool_result(tc["id"], output)
+
+        return interrupted

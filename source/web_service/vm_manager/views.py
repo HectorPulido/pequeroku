@@ -16,6 +16,7 @@ from django.views.decorators.clickjacking import xframe_options_exempt
 
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.permissions import SAFE_METHODS
 from rest_framework.response import Response
@@ -26,6 +27,8 @@ from internal_config.audit import audit_log_http
 from pequeroku.live_access import api_key_can_access_vm, session_can_access_vm
 from platform_api.models import APIKey
 
+from .observations import refresh_one
+from . import lifecycle
 from .preview_access import preview_grant_is_live
 from .preview_proxy import build_preview_response
 from .serializers import (
@@ -37,7 +40,7 @@ from .serializers import (
     ContainerTypeSerializer,
 )
 from .models import Container, FileTemplate, ContainerType
-from .vm_client import VMAction, VMUploadFiles, VMFile
+from .vm_client import VMUploadFiles, VMFile
 
 from .templates import (
     apply_template,
@@ -69,18 +72,12 @@ class ContainersViewSet(viewsets.ModelViewSet, VMSyncMixin):
         # they show up normally. Operators can still inspect them in the admin.
         if user.is_superuser:
             return (
-                super()
-                .get_queryset()
-                .exclude(is_pool=True)
+                Container.workspaces()
                 .select_related("node")
                 .prefetch_related("allowed_users")
             )
 
-        return (
-            Container.visible_containers_for(user)
-            .exclude(is_pool=True)
-            .prefetch_related("allowed_users")
-        )
+        return Container.visible_containers_for(user).prefetch_related("allowed_users")
 
     def _require_owner(self, request, obj):
         """Return a 403 Response if the requester is not the owner (nor a
@@ -93,6 +90,13 @@ class ContainersViewSet(viewsets.ModelViewSet, VMSyncMixin):
                 status=status.HTTP_403_FORBIDDEN,
             )
         return None
+
+    def perform_update(self, serializer):
+        # DRF's standard PUT/PATCH and the IDE rename route share ownership rules.
+        denied = self._require_owner(self.request, serializer.instance)
+        if denied:
+            raise PermissionDenied(denied.data)
+        serializer.save()
 
     def _owner_quota(self, obj):
         """Quota that gates in-place actions (power/upload/download/...).
@@ -114,9 +118,7 @@ class ContainersViewSet(viewsets.ModelViewSet, VMSyncMixin):
         objs = list(page) if page is not None else list(queryset)
 
         if objs:
-            changed = self._sync_statuses(objs)
-            if changed:
-                type(objs[0]).objects.bulk_update(changed, ["status"], batch_size=200)
+            self._sync_statuses(objs)
 
         serializer = self.get_serializer(objs, many=True)
         if page is not None:
@@ -126,10 +128,7 @@ class ContainersViewSet(viewsets.ModelViewSet, VMSyncMixin):
     def retrieve(self, request, *args, **kwargs):
         obj = self.get_object()
         service = self._get_service(obj)
-        response = service.get_vm(str(obj.container_id))
-
-        obj.status = response.get("state", "error")
-        obj.save()
+        refresh_one(obj, service)
 
         serializer = self.get_serializer(obj)
         return Response(serializer.data)
@@ -145,39 +144,15 @@ class ContainersViewSet(viewsets.ModelViewSet, VMSyncMixin):
             )
             return Response("No quota assigned", status=status.HTTP_403_FORBIDDEN)
 
-        # Resolve requested container type (if any)
-        ct_id = cast(str | None, request.data.get("container_type"))
-        ct_name = cast(str | None, request.data.get("container_name"))
-
-        if not ct_id:
-            audit_log_http(
-                request,
-                action="container.create",
-                message="Invalid container type",
-                metadata={"container_type": ct_id},
-                success=False,
-            )
+        ct_id = request.data.get("container_type")
+        ct_name = request.data.get("container_name") or ""
+        if not isinstance(ct_name, str) or len(ct_name) > Container.NAME_LIMIT:
             return Response(
-                "Invalid container type", status=status.HTTP_400_BAD_REQUEST
+                "Invalid container name", status=status.HTTP_400_BAD_REQUEST
             )
-
-        ct: ContainerType | None = None
         try:
             ct = ContainerType.objects.get(pk=int(ct_id))
-        except:
-            audit_log_http(
-                request,
-                action="container.create",
-                message="Invalid container type",
-                metadata={"container_type": ct_id},
-                success=False,
-            )
-            return Response(
-                "Invalid container type", status=status.HTTP_400_BAD_REQUEST
-            )
-
-        # This will not happen
-        if not ct or not isinstance(ct, ContainerType):
+        except (ContainerType.DoesNotExist, TypeError, ValueError, OverflowError):
             audit_log_http(
                 request,
                 action="container.create",
@@ -229,38 +204,31 @@ class ContainersViewSet(viewsets.ModelViewSet, VMSyncMixin):
         except orchestration.NoNodeAvailable:
             return Response(
                 "No node available",
-                status=status.HTTP_501_NOT_IMPLEMENTED,
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
-        if from_pool:
-            audit_log_http(
-                request,
-                action="container.create",
-                target_type="container",
-                target_id=c.pk,
-                message="Container claimed from warm pool",
-                metadata={
-                    "container_id": str(c.container_id),
-                    "container_type": str(ct.pk),
-                    "credits_cost": getattr(ct, "credits_cost", None),
-                    "pool": True,
-                },
-                success=True,
+        except (requests.RequestException, ValueError):
+            return Response(
+                "VM creation could not be confirmed", status=status.HTTP_502_BAD_GATEWAY
             )
-        else:
-            audit_log_http(
-                request,
-                action="container.create",
-                target_type="container",
-                target_id=c.pk,
-                message="Container record created and VM boot scheduled",
-                metadata={
-                    "container_id": str(c.container_id),
-                    "container_type": str(ct.pk),
-                    "credits_cost": getattr(ct, "credits_cost", None),
-                },
-                success=True,
-            )
+        audit_log_http(
+            request,
+            action="container.create",
+            target_type="container",
+            target_id=c.pk,
+            message=(
+                "Container claimed from warm pool"
+                if from_pool
+                else "Container record created and VM boot scheduled"
+            ),
+            metadata={
+                "container_id": str(c.container_id),
+                "container_type": str(ct.pk),
+                "credits_cost": ct.credits_cost,
+                "pool": from_pool,
+            },
+            success=True,
+        )
 
         ser = self.get_serializer(c)
         data = dict(ser.data)
@@ -295,9 +263,9 @@ class ContainersViewSet(viewsets.ModelViewSet, VMSyncMixin):
             return Response(
                 {"error": "name required"}, status=status.HTTP_400_BAD_REQUEST
             )
-        if len(name) > 128:
+        if len(name) > Container.NAME_LIMIT:
             return Response(
-                {"error": "name too long (max 128 characters)"},
+                {"error": f"name too long (max {Container.NAME_LIMIT} characters)"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -427,16 +395,31 @@ class ContainersViewSet(viewsets.ModelViewSet, VMSyncMixin):
 
         try:
             c, warn_msg = orchestration.duplicate_container(
-                user=request.user, source=source, name=f"{source.name}-copy"
+                user=request.user,
+                source=source,
+                name=f"{source.name[:Container.NAME_LIMIT-len('-copy')]}-copy",
             )
         except orchestration.NoNodeAvailable:
-            return Response("No node available", status=status.HTTP_501_NOT_IMPLEMENTED)
-        except requests.HTTPError as e:
+            return Response(
+                "No node available", status=status.HTTP_503_SERVICE_UNAVAILABLE
+            )
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code >= 500:
+                return Response(
+                    "VM duplication could not be confirmed",
+                    status=status.HTTP_502_BAD_GATEWAY,
+                )
             # The node refused (e.g. the source is still running, or has no disk
             # yet). Surface a clean 400 instead of a 500. No DB row was created.
             return Response(
-                {"error": "Could not duplicate container", "detail": str(e)},
+                {"error": "Could not duplicate container"},
                 status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        except (requests.RequestException, ValueError):
+            return Response(
+                "VM duplication could not be confirmed",
+                status=status.HTTP_502_BAD_GATEWAY,
             )
 
         audit_log_http(
@@ -468,22 +451,20 @@ class ContainersViewSet(viewsets.ModelViewSet, VMSyncMixin):
         if not quota:
             return Response("No quota assigned", status=status.HTTP_403_FORBIDDEN)
 
-        service = self._get_service(obj)
-        try:
-            service.delete_vm(obj.container_id)
-        except Exception as e:
-            logger.warning("Could not stop vm, deleting anyway: %s", e)
-
+        confirmed = lifecycle.destroy(obj, self._get_service(obj))
         audit_log_http(
             request,
             action="container.destroy",
             target_type="container",
             target_id=obj.pk,
-            message="Requested container deletion (attempting soft shutdown)",
+            message="VM deletion confirmed" if confirmed else "VM deletion pending",
             metadata={"container_id": obj.container_id},
-            success=True,
+            success=confirmed,
         )
-        self.perform_destroy(obj)
+        if not confirmed:
+            return Response(
+                {"status": "deletion pending"}, status=status.HTTP_202_ACCEPTED
+            )
         return Response({"status": "stopped"})
 
     @action(detail=True, methods=["post"])
@@ -578,79 +559,54 @@ class ContainersViewSet(viewsets.ModelViewSet, VMSyncMixin):
         )
         return Response(response)
 
-    @action(detail=True, methods=["post"])
-    def power_on(self, request, pk=None):
+    def _power(self, request, command, audit_action, message, status_text):
         obj: Container = self.get_object()
         if not self._owner_quota(obj):
             return Response("No quota assigned", status=status.HTTP_403_FORBIDDEN)
 
-        service = self._get_service(obj)
-        # Rebuild the VM record on the node if its cache lost it (e.g. vm-service
-        # restart); idempotent and avoids a 404 on start.
-        self.ensure_vm_record(obj, service)
-        service.action_vm(
-            str(obj.container_id), action=VMAction(action="start", cleanup_disks=False)
-        )
-
-        obj.desired_state = Container.DesirableStatus.RUNNING
-        obj.save(update_fields=["desired_state"])
+        try:
+            lifecycle.power(obj, self._get_service(obj), command)
+        except orchestration.NoNodeAvailable:
+            return Response(
+                "Node unavailable, busy or full",
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        except requests.RequestException:
+            return Response(
+                "VM action could not be confirmed", status=status.HTTP_502_BAD_GATEWAY
+            )
 
         audit_log_http(
             request,
-            action="container.power_on",
+            action=audit_action,
             target_type="container",
             target_id=obj.pk,
-            message="Power on requested",
+            message=message,
             metadata={"container_id": obj.container_id},
             success=True,
         )
-        return Response({"status": "starting...", "desired_state": obj.desired_state})
+        payload = {"status": status_text}
+        if command != "reboot":
+            payload["desired_state"] = obj.desired_state
+        return Response(payload)
+
+    @action(detail=True, methods=["post"])
+    def power_on(self, request, pk=None):
+        return self._power(
+            request, "start", "container.power_on", "Power on requested", "starting..."
+        )
 
     @action(detail=True, methods=["post"])
     def power_off(self, request, pk=None):
-        obj: Container = self.get_object()
-        if not self._owner_quota(obj):
-            return Response("No quota assigned", status=status.HTTP_403_FORBIDDEN)
-
-        service = self._get_service(obj)
-        service.action_vm(
-            str(obj.container_id), action=VMAction(action="stop", cleanup_disks=False)
+        return self._power(
+            request, "stop", "container.power_off", "Power off requested", "stopping..."
         )
-
-        obj.desired_state = Container.DesirableStatus.STOPPED
-        obj.save(update_fields=["desired_state"])
-
-        audit_log_http(
-            request,
-            action="container.power_off",
-            target_type="container",
-            target_id=obj.pk,
-            message="Power off requested",
-            metadata={"container_id": obj.container_id},
-            success=True,
-        )
-        return Response({"status": "stopping...", "desired_state": obj.desired_state})
 
     @action(detail=True, methods=["post"])
     def restart_container(self, request, pk=None):
-        obj: Container = self.get_object()
-        if not self._owner_quota(obj):
-            return Response("No quota assigned", status=status.HTTP_403_FORBIDDEN)
-
-        service = self._get_service(obj)
-        service.action_vm(
-            str(obj.container_id), action=VMAction(action="reboot", cleanup_disks=False)
+        return self._power(
+            request, "reboot", "container.restart", "VM reboot requested", "restarted"
         )
-        audit_log_http(
-            request,
-            action="container.restart_shell",
-            target_type="container",
-            target_id=obj.pk,
-            message="Shell channel reopened",
-            metadata={"container_id": obj.container_id},
-            success=True,
-        )
-        return Response({"status": "restarted"})
 
     @action(detail=True, methods=["get"])
     def download_file(self, request, pk=None):
@@ -827,7 +783,7 @@ class UserViewSet(viewsets.ViewSet):
     def me(self, request):
         """Read-only user info"""
         user = request.user
-        active_containers = Container.objects.filter(user=user).count()
+        active_containers = Container.workspaces().filter(user=user).count()
         quota = getattr(user, "quota", None)
 
         payload = {
@@ -938,7 +894,9 @@ class FileTemplateViewSet(viewsets.ModelViewSet):
         clean = data["clean"]
 
         if request.user.is_superuser:
-            container_obj = get_object_or_404(Container, pk=container_model_id)
+            container_obj = get_object_or_404(
+                Container.workspaces(), pk=container_model_id
+            )
         else:
             # Owners and collaborators may apply templates (it only writes files
             # into the VM). visible_containers_for covers both.

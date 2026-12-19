@@ -1,9 +1,8 @@
 # conftest.py
 import os
+import pathlib
 import sys
 import time
-import types
-import pathlib
 from typing import Tuple
 
 import pytest
@@ -19,40 +18,39 @@ if str(_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(_PKG_ROOT))
 
 # After adjusting sys.path, import project modules
-import settings  # noqa: E402
-import models  # noqa: E402
-from routes import vms  # noqa: E402
 import main  # noqa: E402
+import models  # noqa: E402
+import settings  # noqa: E402
+from implementations.store import RedisStore  # noqa: E402
+from routes import vms  # noqa: E402
 
 
 # ----------------------
 # Test Utilities / Fakes
 # ----------------------
-class InMemoryStore:
+class InMemoryStore(RedisStore):
+    """Keep the serialization boundary without a live Redis or liveness probe."""
+
     def __init__(self):
-        self._data: dict[str, models.VMRecord] = {}
+        self._data = {}
 
-    def put(self, vm: models.VMRecord) -> None:
+    def put(self, vm):
         vm.updated_at = time.time()
-        self._data[vm.id] = vm
+        self._data[vm.id] = self._to_dict(vm)
 
-    def get(self, vm_id: str) -> models.VMRecord:
-        if vm_id not in self._data:
-            raise KeyError(vm_id)
-        return self._data[vm_id]
+    def get(self, vm_id):
+        return self._from_dict(self._data[vm_id])
 
-    def all(self) -> dict[str, models.VMRecord]:
-        return dict(self._data)
+    def get_many(self, ids, *, skip_invalid=False):
+        return {key: self.get(key) for key in ids if key in self._data}
 
-    def set_status(
-        self,
-        vm: models.VMRecord,
-        status: models.VMState,
-        error_reason: str | None = None,
-    ):
-        vm.state = status
-        vm.error_reason = error_reason
-        self.put(vm)
+    def all(self):
+        return {key: self.get(key) for key in self._data}
+
+
+@pytest.fixture
+def memory_store():
+    return InMemoryStore()
 
 
 class FakeRunner:
@@ -89,17 +87,6 @@ class FakeRunner:
         if clear_port:
             vm.ssh_port = None
         self.store.set_status(vm, models.VMState.stopped)
-
-
-class FakeTimer:
-    def __init__(self, interval: float, func, *args, **kwargs):
-        self.func = func
-        self.args = args
-        self.kwargs = kwargs
-
-    def start(self):
-        # Run immediately for deterministic tests
-        self.func(*self.args, **self.kwargs)
 
 
 class FakeChannel:
@@ -140,73 +127,6 @@ class FakeSSHClient:
     def exec_command(self, command: str):
         return None, FakeFile(self._stdout), FakeFile(self._stderr)
 
-    def open_sftp(self):
-        # Minimal fake SFTP client with file/stat behavior
-        class _SFTP:
-            def __init__(self, files: dict[str, bytes] | None = None):
-                self._files = files or {}
-                self._cwd = "/"
-
-            def file(self, path, mode="rb"):
-                # Return a file-like that supports read()
-                data = self._files.get(path, b"")
-                return types.SimpleNamespace(read=lambda: data)
-
-            def open(self, path, mode="wb"):
-                # Return a writer that writes into our dict
-                class _W:
-                    def __init__(self, files: dict[str, bytes], p: str):
-                        self._files = files
-                        self._p = p
-                        self._buf = bytearray()
-
-                    def write(self, b: bytes):
-                        self._buf.extend(b)
-
-                    def close(self):
-                        self._files[self._p] = bytes(self._buf)
-
-                    def __enter__(self):
-                        return self
-
-                    def __exit__(self, exc_type, exc, tb):
-                        self.close()
-
-                return _W(self._files, path)
-
-            def stat(self, path):
-                if path not in self._files and not path.endswith("/"):
-                    raise FileNotFoundError(path)
-                # Return a minimal object with st_mode
-                # Use "100644"-like string for file and "4..."-ish for dir (simulate)
-                is_dir = path.endswith("/")
-                mode = 0o040000 if is_dir else 0o100644
-                return types.SimpleNamespace(st_mode=str(mode))
-
-            def normalize(self, path):
-                if not path or not path.startswith("/"):
-                    return "/" + (path or "")
-                return path
-
-            def mkdir(self, path):
-                # No-op in fake
-                return None
-
-            def chmod(self, path, mode):
-                # No-op in fake
-                return None
-
-        return _SFTP()
-
-    def invoke_shell(self, width=120, height=32):
-        return types.SimpleNamespace(
-            closed=False,
-            recv=lambda n: b"",
-            send=lambda data: None,
-            settimeout=lambda t: None,
-            close=lambda: None,
-        )
-
 
 class FakeTTYBridge:
     def __init__(self, ws, vm, loop=None):
@@ -243,15 +163,17 @@ def auth_header():
 
 
 @pytest.fixture
-def store_and_runner(tmp_path, monkeypatch) -> Tuple[InMemoryStore, FakeRunner, str]:
+def store_and_runner(
+    tmp_path, monkeypatch, memory_store
+) -> Tuple[InMemoryStore, FakeRunner, str]:
     """
     Provide an in-memory store and a fake runner patched into the app modules.
-    Also set a VM_BASE_DIR in a temp path and make threading.Timer deterministic.
+    Also set a VM_BASE_DIR in a temp path.
     """
     base_dir = tmp_path / "vm_data"
     os.makedirs(base_dir, exist_ok=True)
 
-    test_store = InMemoryStore()
+    test_store = memory_store
     test_runner = FakeRunner(test_store, "test-node", str(base_dir))
 
     # patch base dir for any file paths (console, pidfile, etc.)
@@ -261,13 +183,6 @@ def store_and_runner(tmp_path, monkeypatch) -> Tuple[InMemoryStore, FakeRunner, 
     monkeypatch.setattr(vms, "store", test_store, raising=False)
     monkeypatch.setattr(vms, "runner", test_runner, raising=False)
     monkeypatch.setattr(main, "store", test_store, raising=False)
-    monkeypatch.setattr(main, "runner", test_runner, raising=False)
-
-    # Make Timer act immediately for reboot actions
-    import threading
-
-    monkeypatch.setattr(threading, "Timer", FakeTimer, raising=True)
-
     return test_store, test_runner, str(base_dir)
 
 

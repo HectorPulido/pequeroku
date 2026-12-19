@@ -14,6 +14,15 @@ from vm_manager.test_utils import (
 pytestmark = pytest.mark.django_db
 
 
+@pytest.fixture
+def observed_statuses(monkeypatch):
+    monkeypatch.setattr(
+        Reconciler,
+        "_observations",
+        lambda self, objs, **kw: {c.container_id: c.status for c in objs},
+    )
+
+
 class FakeClient:
     def __init__(self):
         self.actions = []
@@ -48,13 +57,12 @@ def _make_two_containers_for_transitions():
     return c1, c2
 
 
-def test_reconcile_batch_transitions_and_audits(monkeypatch):
+def test_reconcile_batch_transitions_and_audits(monkeypatch, observed_statuses):
     c1, c2 = _make_two_containers_for_transitions()
 
     client = FakeClient()
 
     # Avoid external sync and vm-client instantiation
-    monkeypatch.setattr(Reconciler, "_sync_statuses", lambda self, objs: [])
     monkeypatch.setattr(Reconciler, "_service_for", lambda self, c: client)
 
     r = Reconciler(stdout=io.StringIO(), stderr=io.StringIO())
@@ -82,7 +90,9 @@ def test_reconcile_batch_transitions_and_audits(monkeypatch):
     assert off_log.success is True
 
 
-def test_reconcile_batch_handles_action_error_audits_error(monkeypatch):
+def test_reconcile_batch_handles_action_error_audits_error(
+    monkeypatch, observed_statuses
+):
     user = create_user(username="recon_err_user")
     node = create_node()
     c = create_container(user=user, node=node, container_id="vm-err")
@@ -91,7 +101,6 @@ def test_reconcile_batch_handles_action_error_audits_error(monkeypatch):
     c.save()
 
     # No external sync
-    monkeypatch.setattr(Reconciler, "_sync_statuses", lambda self, objs: [])
     # Client that raises on action
     monkeypatch.setattr(Reconciler, "_service_for", lambda self, c: ErrorClient())
 
@@ -110,11 +119,10 @@ def test_reconcile_batch_handles_action_error_audits_error(monkeypatch):
     assert log.metadata.get("status") == "stopped"
 
 
-def test_command_dry_run_counts_actions_without_updates(monkeypatch, capsys):
+def test_command_dry_run_counts_actions_without_updates(
+    monkeypatch, capsys, observed_statuses
+):
     c1, c2 = _make_two_containers_for_transitions()
-
-    # Ensure reconcile does not call any external sync in dry-run
-    monkeypatch.setattr(Reconciler, "_sync_statuses", lambda self, objs: [])
 
     # Run management command with dry-run
     call_command("reconcile_containers", "--dry-run")
@@ -131,7 +139,8 @@ def test_command_dry_run_counts_actions_without_updates(monkeypatch, capsys):
     assert c2.status == "running"
 
 
-def test_loop_mode_runs_pass_then_sleeps(monkeypatch):
+@pytest.mark.django_db(transaction=True)
+def test_loop_mode_runs_pass_then_sleeps(monkeypatch, observed_statuses):
     user = create_user(username="recon_loop_user")
     node = create_node()
     c = create_container(user=user, node=node, container_id="vm-loop")
@@ -140,7 +149,6 @@ def test_loop_mode_runs_pass_then_sleeps(monkeypatch):
     c.save()
 
     client = FakeClient()
-    monkeypatch.setattr(Reconciler, "_sync_statuses", lambda self, objs: [])
     monkeypatch.setattr(Reconciler, "_service_for", lambda self, c: client)
 
     import vm_manager.management.commands.reconcile_containers as cmd_mod
@@ -183,7 +191,9 @@ def test_loop_mode_survives_a_failing_pass(monkeypatch):
         call_command("reconcile_containers", "--loop", "--interval", "1")
 
 
-def test_command_with_container_ids_executes_only_one(monkeypatch, capsys):
+def test_command_with_container_ids_executes_only_one(
+    monkeypatch, capsys, observed_statuses
+):
     user = create_user(username="recon_one_user")
     node = create_node()
     c = create_container(user=user, node=node, container_id="vm-one")
@@ -192,7 +202,6 @@ def test_command_with_container_ids_executes_only_one(monkeypatch, capsys):
     c.save()
 
     client = FakeClient()
-    monkeypatch.setattr(Reconciler, "_sync_statuses", lambda self, objs: [])
     monkeypatch.setattr(Reconciler, "_service_for", lambda self, obj: client)
 
     call_command("reconcile_containers", "--container-ids", str(c.pk))
@@ -213,7 +222,9 @@ def test_command_with_container_ids_executes_only_one(monkeypatch, capsys):
     assert c.status == "provisioning"
 
 
-def test_command_with_multiple_container_ids_does_not_crash(monkeypatch, capsys):
+def test_command_with_multiple_container_ids_does_not_crash(
+    monkeypatch, capsys, observed_statuses
+):
     """Regression: passing several ids used to hit get(pk__in=[...]) ->
     MultipleObjectsReturned. It must now reconcile all of them."""
     user = create_user(username="recon_multi_user")
@@ -226,7 +237,6 @@ def test_command_with_multiple_container_ids_does_not_crash(monkeypatch, capsys)
         c.save()
 
     client = FakeClient()
-    monkeypatch.setattr(Reconciler, "_sync_statuses", lambda self, objs: [])
     monkeypatch.setattr(Reconciler, "_service_for", lambda self, obj: client)
 
     call_command("reconcile_containers", "--container-ids", f"{c1.pk},{c2.pk}")
@@ -234,3 +244,81 @@ def test_command_with_multiple_container_ids_does_not_crash(monkeypatch, capsys)
     out = capsys.readouterr().out
     assert "container_ids=" in out
     assert "actions=2" in out
+
+
+def test_partial_observation_requires_confirmation_and_fresh_intent(monkeypatch):
+    import requests
+    from unittest.mock import Mock
+    from vm_manager.models import Container
+
+    node = create_node()
+    rows = [
+        create_container(
+            node=node,
+            user=create_user(f"obs{i}"),
+            container_id=str(i),
+            status="stopped",
+        )
+        for i in range(5)
+    ]
+    client = Mock()
+    rec = Reconciler(None, None)
+    monkeypatch.setattr(rec, "_get_service_by_node", lambda n: client)
+    monkeypatch.setattr(rec, "_service_for", lambda c: client)
+    client.get_vms.side_effect = requests.Timeout()
+    assert rec.reconcile_batch(rows) == (0, 0)
+    client.get_vms.side_effect = None
+    client.get_vms.return_value = {
+        "data": [
+            {"id": "0", "state": "running"},
+            {"id": "1", "state": "stopped"},
+            {"id": "2", "state": "bogus"},
+        ]
+    }
+    response = requests.Response()
+    response.status_code = 404
+    client.get_vm.side_effect = [
+        requests.HTTPError(response=response),
+        requests.Timeout(),
+    ]
+    client.action_vm.return_value = {"id": "3", "state": "provisioning"}
+    client.ensure_vm.return_value = {"state": "stopped", "id": "3"}
+    Container.objects.filter(pk=rows[1].pk).update(desired_state="stopped")
+    assert rec.reconcile_batch(rows) == (1, 1)
+    assert client.action_vm.call_args.args[0] == "3"
+    assert client.ensure_vm.call_count == 1
+    assert list(
+        Container.objects.filter(node=node)
+        .order_by("pk")
+        .values_list("status", flat=True)
+    ) == ["running", "stopped", "stopped", "provisioning", "stopped"]
+
+
+def test_malformed_inventory_does_not_trigger_recovery():
+    from unittest.mock import Mock
+    from vm_manager.observations import read_batch
+
+    svc = Mock()
+    svc.get_vms.return_value = {"error": "unavailable"}
+    assert read_batch(svc, ["vm-1"], confirm_missing=True) == {}
+    svc.get_vm.assert_not_called()
+
+
+def test_dry_run_does_not_write_health_or_status(monkeypatch):
+    from unittest.mock import Mock
+    from vm_manager.vm_client import VMServiceClient
+
+    c = create_container(status="stopped")
+    previous = c.node.heartbeat_at
+
+    def fetch(self, keys):
+        self.set_healthy(True)
+        return [{"id": c.container_id, "state": "running"}]
+
+    monkeypatch.setattr(VMServiceClient, "get_vms", fetch)
+    action = Mock()
+    monkeypatch.setattr(VMServiceClient, "action_vm", action)
+    call_command("reconcile_containers", "--dry-run")
+    c.refresh_from_db()
+    assert c.status == "stopped" and c.node.heartbeat_at == previous
+    action.assert_not_called()

@@ -17,7 +17,6 @@ from ai_services.minicode.events import (
     AssistantTextStart,
     AssistantTextDelta,
     AssistantTextEnd,
-    ToolCallStarted,
     ToolResult,
     TodosUpdated,
     SubagentStarted,
@@ -249,3 +248,19 @@ def test_task_tool_spawns_subagent_and_returns_report():
     # the subagent's report was fed back as the task tool's result
     tool_msgs = [m for m in session.messages if m["role"] == "tool"]
     assert tool_msgs and "subagent findings" in tool_msgs[0]["content"]
+
+
+def test_non_object_arguments_produce_paired_error_events():
+    events, session = run_agent(
+        make_config(), [_msg(tool_calls=[_tc("c", "bash", "[]")]), _msg("ok")]
+    )
+    assert [type(e).__name__ for e in events[:2]] == ["ToolCallStarted", "ToolResult"]
+    assert session.messages[2]["tool_call_id"] == "c"
+    assert "invalid JSON" in session.messages[2]["content"]
+
+
+def test_step_limit_never_leaves_an_unanswered_call():
+    config = make_config()
+    config.max_steps = 1
+    _, session = run_agent(config, [_msg("summary", [_tc("c", "bash", "{}")])])
+    assert session.messages[-1] == {"role": "assistant", "content": "summary"}

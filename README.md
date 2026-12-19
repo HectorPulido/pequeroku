@@ -50,12 +50,20 @@ docker compose restart vm_services
 SSH keys are generated automatically in the persistent `vm_data` volume, so there is zero key setup. Bringing your own key, or upgrading a checkout that predates `start.sh`? See [UPGRADING.md](./UPGRADING.md). Detailed walkthrough: [Wiki, Getting Started](https://github.com/HectorPulido/pequeroku/wiki/Getting-Started).
 
 
+## Hosting untrusted workloads
+
+The default profile supports trusted local development, including TCG emulation.
+Before sharing a node, follow the [VM isolation and capacity guide](./UPGRADING.md#vm-isolation-and-capacity).
+Use `VM_ISOLATION=shared` on managed Linux KVM nodes and enable
+`VM_REQUIRE_SHARED_NODES=true` on the web service after upgrading the nodes.
+Use `VM_NETWORK=offline` for VMs that only need the management connection.
+
 ## Why PequeRoku
 
 * **Real root on a real VM.** Install Docker, run `systemd`, build a kernel. It is a Linux machine (QEMU/KVM), not a container with guardrails.
 * **Always on.** No cold starts: your workspace is ready when you are, and resets to a clean slate when you want one.
 * **An agent that operates the box.** [Pequenin](#meet-pequenin-the-ai-that-operates-your-vm) edits files, runs your tests, starts servers, and verifies them live inside the VM.
-* **A sandbox for *your* agent.** Point Claude Code — or any MCP client — at [`/mcp`](#drive-it-from-any-agent) and it gets real, disposable, root-access VMs to run code in. The blast radius is one VM, not your laptop.
+* **A sandbox for *your* agent.** Point Claude Code — or any MCP client — at [`/mcp`](#drive-it-from-any-agent) and it gets real, disposable, root-access VMs to run code in. Use the shared profile for untrusted code.
 * **Reachable from anywhere.** The IDE is responsive — laptop, tablet, or phone — with a live preview of whatever your VM serves.
 * **Yours.** Open source (MIT), hackable at every layer, cheap to run on a homelab — with quotas and roles for when you share it with a team.
 

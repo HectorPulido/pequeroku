@@ -1,6 +1,7 @@
 import base64
 import time
 import posixpath
+from pathlib import PurePosixPath
 import shlex
 import paramiko
 import errno
@@ -59,14 +60,14 @@ def _prepare_vm_for_transfer(sftp, cli, dest_path: str = "/app", clean: bool = T
 
 def _sftp_mkdirs(sftp: paramiko.SFTPClient, remote_dir: str):
     parts = remote_dir.strip("/").split("/")
-    cur = "/"
+    cur = PurePosixPath("/")
     for p in parts:
-        cur = posixpath.join(cur, p)
+        cur /= p
         try:
-            _ = sftp.stat(cur)
+            _ = sftp.stat(str(cur))
         except (IOError, OSError) as e:
             if getattr(e, "errno", None) in (errno.ENOENT, 2):
-                sftp.mkdir(cur)
+                sftp.mkdir(str(cur))
             else:
                 raise
 
@@ -91,7 +92,7 @@ def _save_file_bytes(
     try:
         sftp.chmod(full_path, mode)
     except Exception:
-        _run_and_check(cli, f"chmod {oct(mode)} {shlex.quote(full_path)}")
+        _run_and_check(cli, f"chmod {mode:o} {shlex.quote(full_path)}")
 
 
 def send_files(container: VMRecord, files: VMUploadFiles):

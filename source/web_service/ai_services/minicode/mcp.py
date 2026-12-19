@@ -39,6 +39,7 @@ mcp.json schema (opencode-compatible subset)::
 from __future__ import annotations
 
 import json
+from itertools import chain
 import logging
 import re
 from dataclasses import dataclass, field
@@ -86,7 +87,7 @@ def _load_mcp_config(config) -> dict:
     from .tools.vm import client_for_config
 
     client, cid = client_for_config(config)
-    if client is None:
+    if client is None or cid is None:
         return {}
     try:
         resp = client.read_file(cid, MCP_CONFIG_PATH)
@@ -95,7 +96,7 @@ def _load_mcp_config(config) -> dict:
     if not isinstance(resp, dict) or not resp.get("found"):
         return {}
     try:
-        data = json.loads(resp.get("content") or "{}")
+        data = json.loads(str(resp.get("content") or "{}"))
     except Exception:
         logger.warning("%s is not valid JSON; ignoring", MCP_CONFIG_PATH)
         return {}
@@ -265,7 +266,9 @@ class McpHttpClient:
                 msg = resp.json()
         finally:
             resp.close()
-        if isinstance(msg, dict) and msg.get("error"):
+        if not isinstance(msg, dict) or msg.get("id") != req_id:
+            raise McpError("Missing or mismatched MCP response")
+        if msg.get("error"):
             err = msg["error"] or {}
             raise McpError(f"{err.get('code')}: {err.get('message')}")
         return msg.get("result") if isinstance(msg, dict) else None
@@ -274,31 +277,25 @@ class McpHttpClient:
     def _read_sse(resp, req_id) -> dict | None:
         """Return the first SSE ``data:`` message matching ``req_id`` (or any)."""
         buf: list[str] = []
-        for raw in resp.iter_lines(decode_unicode=True):
+        # A final event can end at EOF without a trailing blank line.
+        for raw in chain(resp.iter_lines(decode_unicode=True), [""]):
             if raw is None:
                 continue
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", errors="replace")
             line = raw.rstrip("\r")
-            if line == "":
-                if buf:
-                    try:
-                        msg = json.loads("\n".join(buf))
-                    except Exception:
-                        msg = None
-                    buf = []
-                    if isinstance(msg, dict) and (
-                        req_id is None or msg.get("id") == req_id
-                    ):
-                        return msg
-                continue
-            if line.startswith(":"):
-                continue
             if line.startswith("data:"):
                 buf.append(line[5:].lstrip())
-        if buf:
-            try:
-                return json.loads("\n".join(buf))
-            except Exception:
-                return None
+            elif not line and buf:
+                try:
+                    msg = json.loads("\n".join(buf))
+                except ValueError:
+                    msg = None
+                buf.clear()
+                if isinstance(msg, dict) and (
+                    req_id is None or msg.get("id") == req_id
+                ):
+                    return msg
         return None
 
     def _rpc(self, method: str, params: dict) -> object:
@@ -327,9 +324,25 @@ class McpHttpClient:
         self._notify("notifications/initialized")
 
     def list_tools(self) -> list[dict]:
-        result = self._rpc("tools/list", {}) or {}
-        tools = result.get("tools") if isinstance(result, dict) else None
-        return tools if isinstance(tools, list) else []
+        found = []
+        seen = set()
+        params = {}
+        for _ in range(10):
+            page = self._rpc("tools/list", params)
+            if not isinstance(page, dict) or not isinstance(page.get("tools"), list):
+                break
+            found.extend(page["tools"][: _MAX_TOTAL_TOOLS - len(found)])
+            cursor = page.get("nextCursor")
+            if (
+                len(found) >= _MAX_TOTAL_TOOLS
+                or not isinstance(cursor, str)
+                or not cursor
+                or cursor in seen
+            ):
+                break
+            seen.add(cursor)
+            params = {"cursor": cursor}
+        return found
 
     def call_tool(self, name: str, arguments: dict) -> str:
         result = self._rpc("tools/call", {"name": name, "arguments": arguments or {}})
@@ -390,6 +403,8 @@ def discover_mcp_tools(config) -> list[McpTool]:
     servers = parse_servers(_load_mcp_config(config))
     tools: list[McpTool] = []
     for s in servers:
+        if config.check_vm_request and not config.check_vm_request():
+            break
         client = McpHttpClient(s.url, s.headers, s.timeout_s)
         try:
             client.initialize()
@@ -398,6 +413,7 @@ def discover_mcp_tools(config) -> list[McpTool]:
             logger.warning("%s: connect/list failed: %s", s.name, e)
             client.close()
             continue
+        before = len(tools)
         for t in raw:
             if not isinstance(t, dict):
                 continue
@@ -408,7 +424,7 @@ def discover_mcp_tools(config) -> list[McpTool]:
                 McpTool(
                     s.name,
                     str(tname),
-                    t.get("description") or "",
+                    str(t.get("description") or ""),
                     _normalize_schema(t.get("inputSchema")),
                     client,
                 )
@@ -418,4 +434,6 @@ def discover_mcp_tools(config) -> list[McpTool]:
                     "tool cap %s reached; remaining dropped", _MAX_TOTAL_TOOLS
                 )
                 return tools
+        if len(tools) == before:
+            client.close()
     return tools

@@ -419,11 +419,13 @@ class ProcessTool(Tool):
         resp = resp if isinstance(resp, dict) else {}
         status = resp.get("status", "unknown")
         pid = resp.get("pid")
-        log = resp.get("log", "")
+        log = str(resp.get("log") or "")
         # Advance the offset so the NEXT check returns only output after this one.
         try:
-            offsets[job_id] = int(resp.get("log_size", since or 0) or 0)
-        except Exception:
+            size = resp.get("log_size")
+            if isinstance(size, (str, int)):
+                offsets[job_id] = int(size)
+        except ValueError:
             pass
         if status == "exited":
             _jobs(ctx).pop(job_id, None)

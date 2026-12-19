@@ -131,7 +131,15 @@ VM Lifecycle
 - GET /vms/{vm_id}
   - Fetch a specific VM.
 - GET /vms/list/{vm_ids}
-  - Comma-separated list of IDs.
+  - Comma-separated IDs. Results preserve order and repeated IDs. Missing or
+    unreadable entries are omitted. Confirm an absent VM with a single GET
+    before acting. A corrupt record fails that lookup instead of returning 404.
+  - Redis reads are pipelined in groups of 100 unique IDs. Up to eight worker
+    threads per process check ports for multi-VM batches. This is a TCP
+    observation. SSH sessions still verify the process serving the port.
+  - VM responses include the start timestamp `booted_at` and optional
+    `ssh_ready_at` (Unix seconds). The latter records the most recent successful
+    startup check and resets on each start. Older records may lack it.
 - POST /vms/{vm_id}/actions
   - Body: {"action": "start" | "stop" | "reboot", "cleanup_disks": bool}
   - Start: If already running, returns VMOut; otherwise triggers start and moves to provisioning.
@@ -261,8 +269,9 @@ Fast boot: pre-baked golden image
     falls back to booting the image once under QEMU to bake (works on macOS/HVF).
   - Useful flags: --distro debian12|ubuntu2204, --arch auto|amd64|arm64, --size,
     --packages, --out, --method auto|virt-customize|boot, --force.
-- Then point VM_BASE_IMAGE at the produced qcow2 and set VM_USE_CLOUD_INIT=false.
-  VMs skip the cloud-init seed entirely and SSH is ready in ~10s.
+- Point VM_BASE_IMAGE at the produced qcow2 and keep its adjacent metadata file.
+  Leave VM_USE_CLOUD_INIT unset for automatic selection. To force a mode for
+  older images set it to false for a known golden or true for a plain image.
 
 Run tests & coverage
 - All tests are designed to run without Redis, SSH, or QEMU by mocking those layers.

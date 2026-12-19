@@ -25,7 +25,7 @@ import datetime
 import json
 import re
 
-from vm_manager.vm_client import VMFile, VMUploadFiles
+from ..storage import digest, publish, StorageError
 
 from .base import Tool, ToolContext, truncate
 from . import vm
@@ -47,29 +47,24 @@ def _now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
-def _read_memory(client, cid: str, path: str) -> dict:
-    """Load the memory object, tolerating a missing file or corrupt JSON."""
-    resp = client.read_file(cid, path)
-    if not isinstance(resp, dict) or not resp.get("found"):
-        return {}
+def _read_memory(client, cid, path):
+    response = client.read_file(cid, path)
+    if isinstance(response, dict) and response.get("found") is False:
+        return {}, None
     try:
-        data = json.loads(resp.get("content") or "{}")
-    except (ValueError, TypeError):
-        return {}
-    return data if isinstance(data, dict) else {}
+        text = response["content"]
+        data = json.loads(text)
+        if response.get("found") is not True or not isinstance(data, dict):
+            raise ValueError()
+        return data, digest(text)
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+        raise StorageError(
+            "Cannot read memory. Check memory.json before editing."
+        ) from exc
 
 
-def _write_memory(client, cid: str, path: str, data: dict) -> None:
-    client.upload_files(
-        cid,
-        VMUploadFiles(
-            dest_path="/",
-            clean=False,
-            files=[
-                VMFile(path=path, text=json.dumps(data, ensure_ascii=False, indent=2))
-            ],
-        ),
-    )
+def _write_memory(client, cid, path, data, previous):
+    publish(client, cid, path, json.dumps(data, ensure_ascii=False, indent=2), previous)
 
 
 def _upsert(data: dict, mem_id: str, content: str) -> bool:
@@ -77,7 +72,7 @@ def _upsert(data: dict, mem_id: str, content: str) -> bool:
     it updated an existing memory, False if it created a new one."""
     existing = data.get(mem_id)
     existed = isinstance(existing, dict)
-    created = existing.get("created_at") if existed else None
+    created = existing.get("created_at") if isinstance(existing, dict) else None
     entry = {"content": content, "created_at": created or _now_iso()}
     if existed:
         entry["updated_at"] = _now_iso()
@@ -120,7 +115,7 @@ class SaveMemoryTool(Tool):
 
         client, cid = vm.get_client(ctx)
         path = vm.resolve(ctx, _MEMORY_REL)
-        data = _read_memory(client, cid, path)
+        data, previous = _read_memory(client, cid, path)
 
         raw_id = (args.get("id") or "").strip()
         if raw_id:
@@ -140,7 +135,7 @@ class SaveMemoryTool(Tool):
             data[mem_id] = {"content": content, "created_at": _now_iso()}
             updated = False
 
-        _write_memory(client, cid, path, data)
+        _write_memory(client, cid, path, data, previous)
         vm.audit(
             "save_memory",
             cid,
@@ -165,7 +160,7 @@ class ReadMemoryTool(Tool):
     def execute(self, args: dict, ctx: ToolContext) -> str:
         client, cid = vm.get_client(ctx)
         path = vm.resolve(ctx, _MEMORY_REL)
-        data = _read_memory(client, cid, path)
+        data, previous = _read_memory(client, cid, path)
 
         items = [(k, v) for k, v in data.items() if isinstance(v, dict)]
         if not items:
@@ -212,10 +207,10 @@ class EditMemoryTool(Tool):
 
         client, cid = vm.get_client(ctx)
         path = vm.resolve(ctx, _MEMORY_REL)
-        data = _read_memory(client, cid, path)
+        data, previous = _read_memory(client, cid, path)
 
         updated = _upsert(data, mem_id, content)
-        _write_memory(client, cid, path, data)
+        _write_memory(client, cid, path, data, previous)
         vm.audit(
             "edit_memory",
             cid,
@@ -244,7 +239,7 @@ class DeleteMemoryTool(Tool):
 
         client, cid = vm.get_client(ctx)
         path = vm.resolve(ctx, _MEMORY_REL)
-        data = _read_memory(client, cid, path)
+        data, previous = _read_memory(client, cid, path)
 
         if mem_id not in data:
             if not data:
@@ -252,6 +247,6 @@ class DeleteMemoryTool(Tool):
             return f"Error: no memory with id '{mem_id}'. Saved ids: {', '.join(sorted(data)[:10])}."
 
         data.pop(mem_id)
-        _write_memory(client, cid, path, data)
+        _write_memory(client, cid, path, data, previous)
         vm.audit("delete_memory", cid, "Memory deleted", {"id": mem_id})
         return f"Deleted memory '{mem_id}'. Total memories: {len(data)}."

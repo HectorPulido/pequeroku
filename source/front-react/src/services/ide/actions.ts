@@ -33,6 +33,7 @@ type PollPreviewOptions = {
 	path: string;
 	attempts?: number;
 	delayMs?: number;
+	signal?: AbortSignal;
 };
 
 const containerApiCache = new Map<string, ReturnType<typeof makeApi>>();
@@ -198,6 +199,19 @@ function buildPreviewUrl(containerId: string, port: number, rawPath: string) {
 	return new URL(base + sanitized, window.location.href).toString();
 }
 
+function pause(ms: number, signal?: AbortSignal) {
+	return new Promise<void>((resolve, reject) => {
+		const cancel = () => {
+			clearTimeout(timer);
+			reject(signal?.reason);
+		};
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", cancel);
+			resolve();
+		}, ms);
+		signal?.addEventListener("abort", cancel, { once: true });
+	});
+}
 export async function pollPreview(options: PollPreviewOptions) {
 	const { containerId, port, path, attempts = 10, delayMs = 5000 } = options;
 	if (!port) return null;
@@ -206,25 +220,25 @@ export async function pollPreview(options: PollPreviewOptions) {
 		return mockPollPreview(containerId, port, path);
 	}
 
-	const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-	await delay(delayMs);
-
-	for (let i = 0; i < attempts; i += 1) {
+	const { signal } = options;
+	for (let i = 0; i < attempts; i++) {
+		signal?.throwIfAborted();
+		if (i > 0) await pause(delayMs, signal);
 		const url = buildPreviewUrl(containerId, port, path);
 		let response: Response;
 		try {
 			response = await fetch(url, {
 				method: "HEAD",
+				signal,
 				credentials: "same-origin",
 			});
 		} catch (error) {
+			signal?.throwIfAborted();
 			console.warn("Preview polling error", error);
-			await delay(delayMs);
 			continue;
 		}
 		if (response.status === 200) return { url };
 		if (response.status === 503) throw new Error("Configure an isolated HTTPS preview origin.");
-		await delay(delayMs);
 	}
 	return null;
 }

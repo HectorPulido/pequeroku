@@ -1,3 +1,5 @@
+import { preferences } from "@/lib/preferences";
+
 const THEME_STORAGE_KEY = "pequeroku:theme";
 
 export type Theme = "dark" | "light";
@@ -6,7 +8,7 @@ const subscribers = new Set<(theme: Theme) => void>();
 
 let currentTheme: Theme = ((): Theme => {
 	if (typeof window === "undefined") return "dark";
-	const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+	const stored = preferences.getItem(THEME_STORAGE_KEY);
 	if (stored === "light" || stored === "dark") return stored;
 	if (window.matchMedia?.("(prefers-color-scheme: light)").matches) {
 		return "light";
@@ -26,7 +28,7 @@ function apply(theme: Theme) {
 		}
 	}
 	if (typeof window !== "undefined") {
-		window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+		preferences.setItem(THEME_STORAGE_KEY, theme);
 		window.dispatchEvent(new CustomEvent("themechange", { detail: { theme } }));
 	}
 	subscribers.forEach((listener) => {

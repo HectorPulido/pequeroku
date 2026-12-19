@@ -15,7 +15,6 @@ const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children }) => {
 	useEffect(() => {
 		let cancelled = false;
 
-		console.log("Use mocks", USE_MOCKS);
 		if (USE_MOCKS) {
 			return setReady(true);
 		}
@@ -30,7 +29,9 @@ const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children }) => {
 				}
 			}
 		};
-		checkSession();
+		queueMicrotask(() => {
+			if (!cancelled) void checkSession();
+		});
 		return () => {
 			cancelled = true;
 		};

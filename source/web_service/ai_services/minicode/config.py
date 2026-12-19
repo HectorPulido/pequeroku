@@ -46,6 +46,8 @@ class Config:
     # wrapper; subagents inherit the same object (same VM).
     container: Any = None
     check_vm_request: Callable[[], bool] | None = None
+    # Per-turn connection pool, shared by tools and closed by the pipeline.
+    _vm_client: Any = field(default=None, init=False, repr=False, compare=False)
     # Default timeout (s) for foreground commands via execute_sh.
     foreground_timeout: int = 25
     # ---- Per-turn project context (loaded by the pipeline ONCE, in the worker

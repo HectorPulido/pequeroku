@@ -8,8 +8,8 @@ VM reset/rebuild and known without hitting the VM. This module is the one place
 that talks to both, shared by the WebSocket consumer (async, via
 ``sync_to_async``) and the REST endpoint (sync).
 
-Everything here is best-effort and synchronous: callers run it off the event loop
-(the consumer wraps it in ``sync_to_async``; DRF runs sync views in a threadpool).
+Snapshot reads and writes signal failures to the editor. The read-only REST
+listing retains its best-effort behavior. Callers run VM I/O off the event loop.
 
 NOTE: a workspace "reset" wipes everything under ``/app`` except
 readme.txt/config.json, so conversations are cleared on reset / VM rebuild.
@@ -17,6 +17,7 @@ readme.txt/config.json, so conversations are cleared on reset / VM rebuild.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import logging
 import re
@@ -24,7 +25,8 @@ import shlex
 from typing import Any, cast
 
 from vm_manager.models import Container
-from vm_manager.vm_client import VMServiceClient, VMUploadFiles, VMFile, VMPaths
+from vm_manager.vm_client import VMServiceClient, VMPaths
+from .minicode.storage import StorageError, digest, publish
 from internal_config.models import AIMemory
 
 logger = logging.getLogger(__name__)
@@ -41,28 +43,58 @@ def _service(container: Container) -> VMServiceClient:
     return VMServiceClient(cast(Any, container.node))
 
 
-def read_json(container: Container, path: str) -> dict | None:
-    try:
-        resp = _service(container).read_file(cast(str, container.container_id), path)
-        if isinstance(resp, dict) and resp.get("found"):
-            return cast(dict, json.loads(cast(str, resp.get("content")) or "{}"))
-    except Exception as exc:  # VM unreachable / not ready / bad JSON
-        logger.warning("read %s failed: %s", path, exc)
-    return None
+@dataclass
+class Snapshot:
+    messages: list[dict]
+    revision: str | None = None
 
 
-def write_json(container: Container, path: str, data: dict) -> None:
+def load_snapshot(container: Container, conversation_id: int) -> Snapshot:
+    """A missing file allows create-only. Corrupt or failed reads cannot be saved."""
     try:
-        _service(container).upload_files(
-            cast(str, container.container_id),
-            VMUploadFiles(
-                dest_path="/",
-                clean=False,
-                files=[VMFile(path=path, text=json.dumps(data, ensure_ascii=False))],
-            ),
+        result = _service(container).read_file(
+            str(container.container_id), memory_path(conversation_id)
+        )
+        if result.get("found") is False:
+            return Snapshot([])
+        text = result["content"]
+        if result.get("found") is not True or not isinstance(text, str):
+            raise ValueError
+        messages = json.loads(text)["messages"]
+        if not isinstance(messages, list) or not all(
+            isinstance(m, dict) for m in messages
+        ):
+            raise ValueError
+        return Snapshot(messages, digest(text))
+    except Exception as exc:
+        raise StorageError("The VM conversation could not be read.") from exc
+
+
+def write_conversation(
+    container: Container,
+    conversation_id: int,
+    messages: list[dict],
+    *,
+    previous: str | None = None,
+) -> str:
+    try:
+        text = json.dumps(
+            {"messages": messages},
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return publish(
+            _service(container),
+            str(container.container_id),
+            memory_path(conversation_id),
+            text,
+            previous,
         )
     except Exception as exc:
-        logger.warning("write %s failed: %s", path, exc)
+        raise StorageError(
+            "Save not confirmed. Reload the conversation before retrying."
+        ) from exc
 
 
 def list_conversation_ids(container: Container) -> list[int]:
@@ -75,8 +107,8 @@ def list_conversation_ids(container: Container) -> list[int]:
         if isinstance(entries, list):
             for e in entries:
                 name = e.get("name", "") if isinstance(e, dict) else ""
-                m = _NAME_RE.match(name)
-                if m:
+                m = _NAME_RE.fullmatch(name) if isinstance(name, str) else None
+                if m and len(m.group(1)) <= 10 and 0 < int(m.group(1)) <= 2147483647:
                     ids.append(int(m.group(1)))
     except Exception as exc:
         logger.warning("list failed: %s", exc)
@@ -84,15 +116,14 @@ def list_conversation_ids(container: Container) -> list[int]:
 
 
 def read_conversation(container: Container, conversation_id: int) -> list[dict]:
-    data = read_json(container, memory_path(conversation_id))
-    msgs = (data or {}).get("messages")
-    return cast(list[dict], msgs) if isinstance(msgs, list) else []
-
-
-def write_conversation(
-    container: Container, conversation_id: int, messages: list[dict]
-) -> None:
-    write_json(container, memory_path(conversation_id), {"messages": messages})
+    try:
+        return load_snapshot(container, conversation_id).messages
+    except StorageError:
+        logger.warning(
+            "Conversation read failed for VM %s",
+            container.pk if hasattr(container, "pk") else "?",
+        )
+        return []
 
 
 def get_current_id(user: Any, container: Container) -> int | None:
@@ -119,14 +150,18 @@ def set_current_id(user: Any, container: Container, conversation_id: int) -> Non
         logger.warning("set_current_id failed: %s", exc)
 
 
-def delete_conversation(container: Container, conversation_id: int) -> None:
+def delete_conversation(container: Container, conversation_id: int) -> bool:
     try:
         path = memory_path(conversation_id)
-        _service(container).execute_sh(
+        result = _service(container).execute_sh(
             cast(str, container.container_id), f"rm -f {shlex.quote(path)}"
         )
+        return result.get("ok") is True and result.get("exit_code") in (None, 0)
     except Exception as exc:
-        logger.warning("delete conversation %s failed: %s", conversation_id, exc)
+        logger.warning(
+            "Could not delete conversation %s (%s)", conversation_id, type(exc).__name__
+        )
+        return False
 
 
 def next_conversation_id(container: Container) -> int:

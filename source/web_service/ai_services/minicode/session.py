@@ -64,32 +64,31 @@ class Session:
         per id, and drop orphan ``tool`` messages. Idempotent.
         """
         repaired: list[dict] = []
-        msgs = self.messages
-        n = len(msgs)
-        i = 0
-        while i < n:
-            m = msgs[i]
-            if m.get("role") == "assistant" and m.get("tool_calls"):
-                repaired.append(m)
-                needed = [tc["id"] for tc in m["tool_calls"]]
-                j = i + 1
-                provided: dict = {}
-                while j < n and msgs[j].get("role") == "tool":
-                    provided[msgs[j].get("tool_call_id")] = msgs[j]
-                    j += 1
-                for tid in needed:
-                    repaired.append(
-                        provided.get(
-                            tid,
-                            {"role": "tool", "tool_call_id": tid, "content": _ABORTED},
-                        )
-                    )
-                i = j
-            elif m.get("role") == "tool":
-                i += 1  # orphan (no preceding assistant.tool_calls): discard it
-            else:
-                repaired.append(m)
-                i += 1
+        msgs = self.messages if isinstance(self.messages, list) else []
+        pending = {}
+        for msg in msgs:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            text = msg.get("content")
+            if role == "tool":
+                tid = msg.get("tool_call_id")
+                if isinstance(tid, str) and tid in pending and isinstance(text, str):
+                    pending.pop(tid)["content"] = text
+                continue
+            pending.clear()
+            if role not in ("user", "assistant", "system", "developer"):
+                continue
+            normalized = {
+                "role": role,
+                "content": text if isinstance(text, str) else "",
+            }
+            calls = msg.get("tool_calls")
+            if role == "assistant" and isinstance(calls, list):
+                _pair_calls(calls, normalized, pending)
+            if normalized["content"] or pending:
+                repaired.append(normalized)
+                repaired.extend(pending.values())
         self.messages = repaired
 
     # -- persistence -----------------------------------------------------
@@ -118,3 +117,35 @@ class Session:
         except Exception:
             pass
         return s
+
+
+def _pair_calls(calls, normalized, pending):
+    for call in calls:
+        if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+            continue
+        tid = call.get("id")
+        fn = call["function"]
+        if (
+            not isinstance(tid, str)
+            or not tid
+            or tid in pending
+            or not isinstance(fn.get("name"), str)
+        ):
+            continue
+        args = fn.get("arguments")
+        if isinstance(args, dict):
+            args = json.dumps(args, ensure_ascii=False)
+        if not isinstance(args, str):
+            continue
+        normalized.setdefault("tool_calls", []).append(
+            {
+                "id": tid,
+                "type": "function",
+                "function": {"name": fn["name"], "arguments": args},
+            }
+        )
+        pending[tid] = {
+            "role": "tool",
+            "tool_call_id": tid,
+            "content": _ABORTED,
+        }

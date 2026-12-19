@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { preferences } from "@/lib/preferences";
 import {
 	type FileSystemSearchOptions,
 	type FileSystemSearchResult,
@@ -100,6 +101,25 @@ const buildTreeFromMap = (
 	];
 };
 
+// list_dirs supports several comma-delimited roots. The VM can also return
+// each root as an entry, including duplicates when two roots are nested.
+export function groupEntries(roots: string[], entries: RawListDirEntry[]) {
+	const result = new Map<string, ListDirEntry[]>(roots.map((root) => [root, []]));
+	const seen = new Set<string>();
+	for (const entry of entries) {
+		if (typeof entry?.path !== "string" || typeof entry.name !== "string") continue;
+		const path = normalizePath(entry.path);
+		if (path === DEFAULT_ROOT || seen.has(path)) continue;
+		seen.add(path);
+		result.get(parentPath(path))?.push({
+			...entry,
+			path,
+			path_type: entry.path_type === "directory" ? "folder" : entry.path_type,
+		});
+	}
+	return result;
+}
+
 export const buildFileTreeFromEntries = (entries: RawListDirEntry[]): FileNode[] => {
 	const entriesMap = new Map<string, ListDirEntry[]>();
 	const expanded = new Set<string>([DEFAULT_ROOT]);
@@ -149,11 +169,20 @@ export async function performFileAction(
 	refresh: (targets?: string[]) => Promise<void> | void,
 	ui: FileActionUI = defaultUI,
 ) {
+	async function checkDestination(target: string) {
+		const name = target.split("/").at(-1);
+		if (!name || name === "." || name === "..") throw new Error("Choose a valid file name.");
+		const result = (await fs.call("list_dirs", { path: parentPath(target) })) as ListDirsResponse;
+		if (!Array.isArray(result?.entries)) throw new Error("Could not verify the destination.");
+		if (result.entries.some((entry) => entry.path === target))
+			throw new Error(`${target} already exists.`);
+	}
 	switch (action) {
 		case "delete": {
 			if (ui.confirm(`Delete "${path}"?`)) {
 				await fs.call("delete_path", { path });
 				await refresh([parentPath(path)]);
+				return true;
 			}
 			break;
 		}
@@ -163,8 +192,10 @@ export async function performFileAction(
 			if (newName && newName !== currentName) {
 				const base = path.substring(0, path.lastIndexOf("/"));
 				const newPath = `${base}/${newName}`.replace("//", "/");
+				await checkDestination(newPath);
 				await fs.call("move_path", { src: path, dst: newPath });
 				await refresh([base || DEFAULT_ROOT, parentPath(newPath)]);
+				return true;
 			}
 			break;
 		}
@@ -174,6 +205,7 @@ export async function performFileAction(
 				const destination =
 					selectionType === "folder" ? path : path.substring(0, path.lastIndexOf("/"));
 				const newFilePath = `${destination}/${newFileName}`.replace("//", "/");
+				await checkDestination(newFilePath);
 				await fs.call("write", { path: newFilePath, content: "" });
 				await refresh([destination || DEFAULT_ROOT]);
 			}
@@ -214,25 +246,13 @@ export const useFileTree = (containerId: string, service: FileSystemWebService) 
 	);
 
 	const persistExpanded = useCallback(() => {
-		try {
-			const arr = Array.from(expandedRef.current);
-			window.localStorage.setItem(storageKeys.expanded, JSON.stringify(arr));
-		} catch {
-			/* ignore */
-		}
+		preferences.setItem(storageKeys.expanded, JSON.stringify(Array.from(expandedRef.current)));
 	}, [storageKeys.expanded]);
 
 	const persistSelected = useCallback(
 		(path: string | null) => {
-			try {
-				if (path) {
-					window.localStorage.setItem(storageKeys.selected, path);
-				} else {
-					window.localStorage.removeItem(storageKeys.selected);
-				}
-			} catch {
-				/* ignore */
-			}
+			if (path) preferences.setItem(storageKeys.selected, path);
+			else preferences.removeItem(storageKeys.selected);
 		},
 		[storageKeys.selected],
 	);
@@ -260,44 +280,31 @@ export const useFileTree = (containerId: string, service: FileSystemWebService) 
 
 	const fetchDirectories = useCallback(
 		async (paths: string[]) => {
-			const uniqueTargets = Array.from(
+			const roots = Array.from(
 				new Set(
-					paths.map((path) => normalizePath(path)).filter((path) => path.startsWith(DEFAULT_ROOT)),
+					paths
+						.map(normalizePath)
+						.filter((path) => path === DEFAULT_ROOT || path.startsWith("/app/")),
 				),
 			);
-
-			if (!uniqueTargets.length) return;
-
-			for (const path of uniqueTargets) {
+			const map = entriesRef.current;
+			for (let i = 0; i < roots.length; i += 16) {
+				const group = roots.slice(i, i + 16);
 				try {
-					const res = await service.call<ListDirsResponse>("list_dirs", { path });
-					const rawEntries = Array.isArray(res?.entries) ? res.entries : [];
-					const entries = rawEntries
-						.map<ListDirEntry | null>((entry) => {
-							const normalizedType = entry.path_type === "directory" ? "folder" : entry.path_type;
-							const safeType: ListDirEntry["path_type"] =
-								normalizedType === "folder" ? "folder" : "file";
-							const normalizedPath = normalizePath(entry.path);
-							if (!normalizedPath || normalizedPath === path) {
-								return null;
-							}
-							return {
-								name: entry.name,
-								path: normalizedPath,
-								path_type: safeType,
-							};
-						})
-						.filter((entry): entry is ListDirEntry => entry !== null);
-					entriesRef.current.set(path, entries);
+					const reply = await service.call<ListDirsResponse>("list_dirs", {
+						path: group.join(","),
+					});
+					if (entriesRef.current !== map) return;
+					if (!Array.isArray(reply?.entries)) continue;
+					for (const [path, entries] of groupEntries(group, reply.entries)) map.set(path, entries);
 				} catch (error) {
 					console.error("file tree fetch failed", error);
 				}
 			}
-			rebuildTree();
+			if (entriesRef.current === map) rebuildTree();
 		},
-		[rebuildTree, service],
+		[service, rebuildTree],
 	);
-
 	const refreshPaths = useCallback(
 		async (paths?: string[]) => {
 			const targets = paths?.length
@@ -312,7 +319,7 @@ export const useFileTree = (containerId: string, service: FileSystemWebService) 
 		ensureRoot();
 
 		try {
-			const raw = window.localStorage.getItem(storageKeys.expanded);
+			const raw = preferences.getItem(storageKeys.expanded);
 			if (raw) {
 				const parsed = JSON.parse(raw) as unknown;
 				if (Array.isArray(parsed)) {
@@ -327,7 +334,7 @@ export const useFileTree = (containerId: string, service: FileSystemWebService) 
 		}
 
 		try {
-			const stored = window.localStorage.getItem(storageKeys.selected);
+			const stored = preferences.getItem(storageKeys.selected);
 			if (stored) {
 				const normalized = normalizePath(stored);
 				setSelectedFileState(normalized === DEFAULT_ROOT ? null : normalized);
@@ -336,9 +343,13 @@ export const useFileTree = (containerId: string, service: FileSystemWebService) 
 			setSelectedFileState(null);
 		}
 
-		refreshPaths([DEFAULT_ROOT, ...Array.from(expandedRef.current.values())]).catch((error) => {
-			console.error("file tree bootstrap failed", error);
+		let cancelled = false;
+		queueMicrotask(() => {
+			if (!cancelled) void refreshPaths();
 		});
+		return () => {
+			cancelled = true;
+		};
 	}, [ensureRoot, refreshPaths, storageKeys.expanded, storageKeys.selected]);
 
 	useEffect(() => {
@@ -353,22 +364,28 @@ export const useFileTree = (containerId: string, service: FileSystemWebService) 
 		]);
 		let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
+		const changed = new Set<string>();
+		let full = false;
+		let connected = false;
 		const queueRefresh = (targets?: string[]) => {
+			if (!targets) full = true;
+			for (const target of targets ?? []) changed.add(target);
 			if (refreshTimer) return;
 			refreshTimer = setTimeout(() => {
 				refreshTimer = null;
-				refreshPaths(targets).catch((error) => {
-					console.error("file tree refresh failed", error);
-				});
+				const paths = full ? undefined : Array.from(changed);
+				changed.clear();
+				full = false;
+				void refreshPaths(paths);
 			}, 120);
 		};
-
 		const unsubscribe = service.onBroadcast(
 			(event: { event?: unknown; type?: unknown; path?: unknown; dst?: unknown }) => {
 				const rawType = event?.event ?? event?.type;
 				const eventType = typeof rawType === "string" ? rawType : "";
 				if (eventType === "connected") {
-					queueRefresh();
+					if (connected) queueRefresh();
+					connected = true;
 					return;
 				}
 				if (!eventType || !refreshEvents.has(eventType)) {
@@ -378,6 +395,7 @@ export const useFileTree = (containerId: string, service: FileSystemWebService) 
 				if ("path" in event && typeof event.path === "string") {
 					targets.add(parentPath(event.path));
 				}
+				if ("src" in event && typeof event.src === "string") targets.add(parentPath(event.src));
 				if ("dst" in event && typeof event.dst === "string") {
 					targets.add(parentPath(event.dst));
 				}
@@ -409,7 +427,7 @@ export const useFileTree = (containerId: string, service: FileSystemWebService) 
 	};
 
 	const handleAction = async (action: string, path: string, selectionType: string) => {
-		await performFileAction(
+		return performFileAction(
 			action,
 			path,
 			selectionType,
@@ -461,9 +479,8 @@ export const useFileTree = (containerId: string, service: FileSystemWebService) 
 				persistExpanded();
 			}
 			await fetchDirectories(folders);
-			rebuildTree();
 		},
-		[fetchDirectories, persistExpanded, rebuildTree],
+		[fetchDirectories, persistExpanded],
 	);
 
 	return {
@@ -472,7 +489,7 @@ export const useFileTree = (containerId: string, service: FileSystemWebService) 
 		setSelectedFile,
 		handleToggleFolder,
 		handleAction,
-		refreshTree: () => refreshPaths(),
+		refreshTree: useCallback(() => refreshPaths(), [refreshPaths]),
 		search,
 		reset,
 		ensurePathVisible,

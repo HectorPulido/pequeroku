@@ -2,6 +2,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import type { ITheme } from "@xterm/xterm";
 import { Terminal } from "@xterm/xterm";
+import { preferences } from "@/lib/preferences";
 import "@xterm/xterm/css/xterm.css";
 import {
 	GithubCircle,
@@ -35,7 +36,7 @@ const MAX_CONSOLE_PX = 640;
 // column (which would leave the editor at 0). The editor itself now lays out
 // correctly at any height (see Editor.tsx: flex-1/min-h-0), so this only needs to
 // guarantee the tabs + status bar + a few lines stay visible.
-const MIN_EDITOR_PX = 140;
+const MIN_EDITOR_PX = 180;
 
 /** Largest the console may grow without covering the editor, given its container. */
 const consoleMaxFor = (panel: HTMLElement | null): number => {
@@ -301,7 +302,8 @@ const TerminalPanel: React.FC<{
 
 	useEffect(() => {
 		if (isCollapsed) return;
-		requestAnimationFrame(() => fitAllTerminals());
+		const frame = requestAnimationFrame(fitAllTerminals);
+		return () => cancelAnimationFrame(frame);
 	}, [fitAllTerminals, isCollapsed]);
 
 	useEffect(() => {
@@ -321,8 +323,9 @@ const TerminalPanel: React.FC<{
 
 	const readInitialHeight = () => {
 		if (typeof window === "undefined") return 320;
-		const savedHeight = window.localStorage.getItem(storageKey);
-		return savedHeight ? parseInt(savedHeight, 10) : 320;
+		const saved = Number(preferences.getItem(storageKey));
+		if (Number.isFinite(saved) && saved >= MIN_CONSOLE_PX) return Math.min(saved, MAX_CONSOLE_PX);
+		return 320;
 	};
 
 	const [height, setHeight] = useState(readInitialHeight);
@@ -360,7 +363,7 @@ const TerminalPanel: React.FC<{
 		if (!isResizing) return;
 		setIsResizing(false);
 		if (typeof window !== "undefined") {
-			window.localStorage.setItem(storageKey, String(height));
+			preferences.setItem(storageKey, String(height));
 			window.dispatchEvent(new CustomEvent("terminal-resize", { detail: { target: "console" } }));
 		}
 	}, [height, isResizing, storageKey]);
@@ -518,19 +521,19 @@ const TerminalPanel: React.FC<{
 					setIsResizing(true);
 				}}
 				onDoubleClick={() => {
-					const initial = readInitialHeight();
+					const initial = 320;
 					setHeight(initial);
 					if (typeof window !== "undefined") {
-						window.localStorage.setItem(storageKey, String(initial));
+						preferences.setItem(storageKey, String(initial));
 					}
 				}}
 				onKeyDown={(event) => {
 					const step = 20;
 					if (event.key === "Enter") {
-						const initial = readInitialHeight();
+						const initial = 320;
 						setHeight(initial);
 						if (typeof window !== "undefined") {
-							window.localStorage.setItem(storageKey, String(initial));
+							preferences.setItem(storageKey, String(initial));
 						}
 						event.preventDefault();
 						return;
@@ -541,7 +544,7 @@ const TerminalPanel: React.FC<{
 						const next = Math.max(MIN_CONSOLE_PX, Math.min(max, height + delta));
 						setHeight(next);
 						if (typeof window !== "undefined") {
-							window.localStorage.setItem(storageKey, String(next));
+							preferences.setItem(storageKey, String(next));
 						}
 						event.preventDefault();
 					}

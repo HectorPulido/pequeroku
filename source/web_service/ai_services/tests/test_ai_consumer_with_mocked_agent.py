@@ -14,61 +14,6 @@ from vm_manager.test_utils import (
 pytestmark = pytest.mark.django_db
 
 
-class FakeAgent:
-    """
-    Minimal fake Agent that the AIConsumer expects:
-    - has attribute `model`
-    - async run_tool_loop(self, messages, summary_tools, on_tool_call, container=...)
-      returns (messages, token_usage)
-    - async get_response_no_tools(self, messages, response_while_thinking, on_chunk, on_finish)
-      streams chunks via on_chunk, then on_finish, and returns (messages_with_assistant, token_usage)
-    """
-
-    def __init__(
-        self, chunks=None, final_text="Hi there!", usage_tools=None, usage_resp=None
-    ):
-        self.model = "gpt-mocked"
-        self._chunks = chunks or ["Hi", " there"]
-        self._final_text = final_text
-        # usage dicts: {"prompt_tokens": int, "completion_tokens": int, "total_tokens": int}
-        self._usage_tools = usage_tools or {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-        }
-        self._usage_resp = usage_resp or {
-            "prompt_tokens": 0,
-            "completion_tokens": len(self._chunks),
-            "total_tokens": len(self._chunks),
-        }
-
-    async def run_tool_loop(self, messages, summary_tools, on_tool_call=None, **kwargs):
-        # No tool calls; return unchanged messages and usage
-        return messages, self._usage_tools
-
-    async def get_response_no_tools(
-        self,
-        messages,
-        response_while_thinking,
-        on_chunk=None,
-        on_finish=None,
-    ):
-        # Stream chunks
-        for ch in self._chunks:
-            if on_chunk is not None:
-                await on_chunk(ch)
-
-        # Append final assistant message
-        new_messages = list(messages)
-        new_messages.append({"role": "assistant", "content": self._final_text})
-
-        # Notify finish
-        if on_finish is not None:
-            await on_finish(self._final_text)
-
-        return new_messages, self._usage_resp
-
-
 def build_auth_app(user, route):
     # Minimal auth middleware to inject the test user into scope
     class FakeAuthMiddleware:
@@ -108,50 +53,39 @@ def test_ai_consumer_with_mocked_agent_streams_and_updates_quota(monkeypatch):
     node = create_node()
     container = create_container(user=user, node=node, container_id="vm-mocked-1")
 
-    # Patch the consumer module and inject our FakeAgent instance
     import ai_services.ai_consumers as ai_consumers
+    from ai_services.minicode.frontends.pipeline import TokenUsage
 
-    fake_agent = FakeAgent(chunks=["Hola", " mundo", "!"], final_text="Hola mundo!")
-    # Patch consumer-level agent to avoid real API calls
-    monkeypatch.setattr(ai_consumers, "agent", fake_agent)
-
-    # Fake run_pipeline to simulate streaming and avoid network usage
     async def fake_run_pipeline(
-        query,
-        messages,
-        container_obj,
-        on_chunk,
-        on_tool_call,
-        on_start_chunking,
-        on_finish_chunking,
-        on_event=None,
+        query, messages, on_chunk, on_start_chunking, on_finish_chunking, **kwargs
     ):
-        new_messages = list(messages)
-        new_messages.append({"role": "user", "content": query})
-        # start stream event
+        chunks = ["Hola", " mundo", "!"]
         await on_start_chunking()
-        # stream chunks and finish
-        streamed_messages, _ = await fake_agent.get_response_no_tools(
-            new_messages, False, on_chunk=on_chunk, on_finish=on_finish_chunking
-        )
-        # return messages and a dummy token usage
-        return streamed_messages, {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-        }
+        for text in chunks:
+            await on_chunk(text)
+        answer = "".join(chunks)
+        await on_finish_chunking(answer)
+        return [
+            *messages,
+            {"role": "user", "content": query},
+            {"role": "assistant", "content": answer},
+        ], TokenUsage(model="gpt-mocked")
 
     monkeypatch.setattr(ai_consumers, "run_pipeline", fake_run_pipeline, raising=True)
 
     # Patch static DB helpers to avoid cross-thread issues and to simulate quota decrease
-    calls = {"uses": 3, "memory": []}
+    remaining = 3
 
     async def fake_get_quota(user_id):
-        return object(), calls["uses"]
+        return object(), remaining
 
-    async def fake_set_quota(user, query, response, container, token_usage):
-        # decrement uses once per full exchange
-        calls["uses"] = max(calls["uses"] - 1, 0)
+    async def fake_reserve(user, query, container):
+        nonlocal remaining
+        remaining -= 1
+        return 1
+
+    async def fake_set_quota(log_id, response, token_usage):
+        assert log_id == 1 and response == "Hola mundo!"
 
     async def fake_get_container_simple(pk):
         return container
@@ -163,10 +97,14 @@ def test_ai_consumer_with_mocked_agent_streams_and_updates_quota(monkeypatch):
     # so the consumer stays hermetic (no real VM round-trips).
     monkeypatch.setattr(ai_consumers.convo, "list_conversation_ids", lambda c: [])
     monkeypatch.setattr(ai_consumers.convo, "get_current_id", lambda u, c: None)
-    monkeypatch.setattr(ai_consumers.convo, "read_conversation", lambda c, cid: [])
+    monkeypatch.setattr(
+        ai_consumers.convo,
+        "load_snapshot",
+        lambda c, cid: ai_consumers.convo.Snapshot([]),
+    )
 
-    def _fake_write_conversation(c, cid, messages):
-        calls["memory"] = messages
+    def _fake_write_conversation(c, cid, messages, *, previous):
+        return "saved"
 
     monkeypatch.setattr(
         ai_consumers.convo, "write_conversation", _fake_write_conversation
@@ -177,7 +115,10 @@ def test_ai_consumer_with_mocked_agent_streams_and_updates_quota(monkeypatch):
         ai_consumers.AIConsumer, "_get_quota", staticmethod(fake_get_quota)
     )
     monkeypatch.setattr(
-        ai_consumers.AIConsumer, "_set_quota", staticmethod(fake_set_quota)
+        ai_consumers.AIConsumer, "_reserve_turn", staticmethod(fake_reserve)
+    )
+    monkeypatch.setattr(
+        ai_consumers.AIConsumer, "_finish_turn", staticmethod(fake_set_quota)
     )
     monkeypatch.setattr(
         ai_consumers.AIConsumer,
@@ -263,7 +204,7 @@ def test_ai_consumer_with_mocked_agent_streams_and_updates_quota(monkeypatch):
         # Quota updated event
         evt2 = await drain_until(communicator, lambda e: e.get("event") == "connected")
         assert evt2 and evt2.get("event") == "connected"
-        assert evt2["ai_uses_left_today"] <= uses_initial
+        assert evt2["ai_uses_left_today"] == uses_initial - 1
 
         await communicator.disconnect()
 

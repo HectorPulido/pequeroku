@@ -14,7 +14,8 @@ import fnmatch
 import posixpath
 import re
 
-from vm_manager.vm_client import SearchRequest, VMFile, VMPaths, VMUploadFiles
+from vm_manager.vm_client import SearchRequest, VMPaths
+from ..storage import publish, upload
 
 from .base import Tool, ToolContext, truncate
 from . import vm
@@ -36,14 +37,7 @@ def _read_file(client, cid: str, path: str) -> dict:
 
 def _write_file(client, cid: str, path: str, content: str) -> None:
     """Write (create/overwrite) a text file on the VM."""
-    client.upload_files(
-        cid,
-        VMUploadFiles(
-            dest_path="/",
-            clean=False,
-            files=[VMFile(path=path, text=content)],
-        ),
-    )
+    upload(client, cid, path, content)
 
 
 def _list_dir(client, cid: str, path: str, depth: int = 1) -> list[dict]:
@@ -105,31 +99,40 @@ def _block_anchor(content: str, old: str) -> list[tuple[int, int]]:
     last = next((l.strip() for l in reversed(old_lines) if l.strip()), "")
     if not first or not last:
         return []
-    clines = content.split("\n")
-    offsets = [0]
-    for l in clines:
-        offsets.append(offsets[-1] + len(l) + 1)
-    out: list[tuple[int, int]] = []
-    for i, line in enumerate(clines):
-        if line.strip() != first:
-            continue
-        for j in range(i + 1, len(clines)):
-            if clines[j].strip() == last:
-                out.append((offsets[i], offsets[j] + len(clines[j])))
-                break
-    return out
+    # Walk backwards so every first line sees the closest following end.
+    # Repeated start markers with no end used to rescan the entire suffix.
+    end: int | None = None
+    offset = len(content) + 1
+    matches = []
+    for line in reversed(content.split("\n")):
+        offset -= len(line) + 1
+        stripped = line.strip()
+        if stripped == first and end is not None:
+            matches.append((offset, end))
+        if stripped == last:
+            end = offset + len(line)
+    return matches[::-1]
 
 
 def apply_edit(content: str, old: str, new: str, replace_all: bool = False) -> str:
+    if not old:
+        raise EditError("oldString must not be empty for replacement.")
+    if replace_all and old in content:
+        return content.replace(old, new)
     for strategy in (_exact, _flexible, _block_anchor):
         matches = strategy(content, old)
         if not matches:
             continue
         if replace_all:
-            result = content
-            for s, e in sorted(matches, reverse=True):
-                result = result[:s] + new + result[e:]
-            return result
+            parts = []
+            last = 0
+            for start, end in matches:
+                if start < last:
+                    raise EditError("Overlapping blocks. Provide more context.")
+                parts.extend((content[last:start], new))
+                last = end
+            parts.append(content[last:])
+            return "".join(parts)
         if len(matches) > 1:
             raise EditError(
                 f"oldString appears {len(matches)} times; add more surrounding "
@@ -201,10 +204,10 @@ class ReadTool(Tool):
             return f"Error: binary file, cannot read as text: {path}"
 
         offset = max(int(args.get("offset", 1) or 1), 1)
-        limit = int(args.get("limit", DEFAULT_READ_LIMIT) or DEFAULT_READ_LIMIT)
+        limit = max(1, int(args.get("limit", DEFAULT_READ_LIMIT) or DEFAULT_READ_LIMIT))
         lines = content.split("\n")
         chunk = lines[offset - 1 : offset - 1 + limit]
-        out = []
+        out: list[str] = []
         for i, line in enumerate(chunk, start=offset):
             if len(line) > MAX_LINE_CHARS:
                 line = line[:MAX_LINE_CHARS] + "… (line truncated)"
@@ -238,7 +241,7 @@ class WriteTool(Tool):
         _write_file(client, cid, path, content)
         vm.audit("create_file", cid, "File created", {"path": path})
         n = len(content.splitlines())
-        return f"Wrote {path} ({n} lines).\n--- content ---\n{content}"
+        return f"Wrote {path} ({n} lines)."
 
 
 class EditTool(Tool):
@@ -273,10 +276,18 @@ class EditTool(Tool):
         path = vm.resolve(ctx, args["filePath"])
         old = args.get("oldString", "")
         new = args["newString"]
+        if (
+            not isinstance(old, str)
+            or not isinstance(new, str)
+            or not isinstance(args.get("replaceAll", False), bool)
+        ):
+            return "Error: edit requires strings and a boolean replaceAll."
         if old == new:
             return "Error: oldString and newString are identical."
         if old == "":
-            _write_file(client, cid, path, new)
+            if _read_file(client, cid, path).get("found") is not False:
+                return "Error: cannot create over an existing or unreadable file. Use write for explicit replacement."
+            publish(client, cid, path, new, None)
             vm.audit("create_file", cid, "File created (edit)", {"path": path})
             return f"Created {path}."
 

@@ -270,3 +270,27 @@ def test_types_lists_allowed(api, fake_vm, user_with_type):
     names = {t["name"] for t in res.json()}
     assert "small" in names
     assert res.json()[0]["credits_cost"] == 1
+
+
+def test_inactive_owner_cannot_be_restarted(api, fake_vm, owned_container):
+    user, _, c = owned_container
+    quota = user.quota
+    quota.active = False
+    quota.save(update_fields=["active"])
+    result = api(make_key(user)).post(
+        f"/api/v1/containers/{c.pk}/actions/", {"action": "restart"}, format="json"
+    )
+    assert result.status_code == 403
+    c.refresh_from_db()
+    assert c.desired_state == "stopped"
+
+
+def test_name_limit_checked_before_provisioning(api, fake_vm, user_with_type):
+    user, ct = user_with_type
+    created = fake_vm.created
+    result = api(make_key(user)).post(
+        "/api/v1/containers/",
+        {"type": ct.pk, "name": "x" * (Container.NAME_LIMIT + 1)},
+        format="json",
+    )
+    assert result.status_code == 400 and fake_vm.created == created

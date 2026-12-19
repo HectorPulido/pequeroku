@@ -1,5 +1,6 @@
 import { EditPencil, Sparks, WarningTriangle } from "iconoir-react";
 import type React from "react";
+import { memo } from "react";
 import type { AssistantPart, ChatMessage as ChatMessageType, ToolPart } from "@/hooks/useAiChat";
 import CopyButton from "./CopyButton";
 import Markdown from "./Markdown";
@@ -68,8 +69,8 @@ const ChatMessage: React.FC<ChatMessageProps> = ({ message, streaming = false, o
 							<button
 								type="button"
 								onClick={onEdit}
-								title="Edit in a new branch"
-								aria-label="Edit message in a new branch"
+								title={message.interrupted ? "Edit and retry" : "Edit in a new branch"}
+								aria-label={message.interrupted ? "Edit and retry" : "Edit message in a new branch"}
 								className="inline-flex items-center rounded p-1 text-gray-500 transition hover:text-gray-200"
 							>
 								<EditPencil className="h-3.5 w-3.5" />
@@ -142,7 +143,7 @@ const ChatMessage: React.FC<ChatMessageProps> = ({ message, streaming = false, o
 							return (
 								<div key={part.id} className="my-1 text-xs text-gray-400">
 									<span className="font-mono text-indigo-300">↳ {part.agentType}</span> subagent{" "}
-									{part.status === "finished" ? "finished" : "running…"}
+									{part.status === "started" ? "running…" : part.status}
 								</div>
 							);
 						case "info":
@@ -177,4 +178,4 @@ const ChatMessage: React.FC<ChatMessageProps> = ({ message, streaming = false, o
 	);
 };
 
-export default ChatMessage;
+export default memo(ChatMessage);

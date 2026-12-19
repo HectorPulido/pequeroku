@@ -60,7 +60,13 @@ def test_web_read_strips_scripts_and_returns_text(monkeypatch):
     )
 
     class FakeResp:
-        text = html
+        encoding = "utf-8"
+
+        def iter_content(self, chunk_size):
+            yield html.encode()
+
+        def close(self):
+            pass
 
         def raise_for_status(self):
             return None
@@ -83,3 +89,21 @@ def test_web_read_reports_errors(monkeypatch):
 
 def test_web_read_empty_url_is_guarded():
     assert "url" in WebReadTool().execute({"url": ""}, None)
+
+
+def test_large_page_stops_streaming_and_closes(monkeypatch):
+    from unittest.mock import Mock
+
+    response = Mock()
+
+    def stream(**kwargs):
+        yield b"123456"
+        raise AssertionError("oversized page was still read")
+
+    response.iter_content = stream
+    session = Mock()
+    session.get.return_value = response
+    monkeypatch.setattr(internet, "_MAX_PAGE_BYTES", 5)
+    monkeypatch.setattr(internet, "public_http_session", lambda: nullcontext(session))
+    assert "exceeds" in WebReadTool().execute({"url": "https://example.org"}, None)
+    response.close.assert_called_once()

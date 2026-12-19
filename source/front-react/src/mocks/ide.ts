@@ -554,7 +554,10 @@ export class MockFileSystemWebService {
 			}
 			case "read": {
 				const path = typeof payload.path === "string" ? payload.path : "";
-				return { content: readFile(this.containerId, path) } as T;
+				return {
+					content: readFile(this.containerId, path),
+					found: getContainerState(this.containerId).get(path)?.type === "file",
+				} as T;
 			}
 			case "write": {
 				const path = typeof payload.path === "string" ? payload.path : "";
@@ -598,6 +601,7 @@ export class MockFileSystemWebService {
 		return searchFiles(this.containerId, options.pattern.trim());
 	}
 
+	reconnect() {}
 	public close() {
 		// No-op for mock mode
 	}

@@ -53,7 +53,7 @@ class _FakeStdout:
 
 
 class _FakeTransport:
-    sock = None
+    sock: FakeMachine | None = None
 
     def is_active(self) -> bool:
         return True
@@ -212,14 +212,11 @@ def _vm(id_: str, port: int) -> VMRecord:
 
 
 @pytest.fixture(autouse=True)
-def _reset_globals():
+def _reset_globals(monkeypatch):
+    monkeypatch.setattr(ssh_pool, "_files", ssh_pool.SSHPool(4, with_sftp=True))
     MACHINES.clear()
-    ssh_pool._idle.clear()
-    ssh_pool._sems.clear()
     yield
     MACHINES.clear()
-    ssh_pool._idle.clear()
-    ssh_pool._sems.clear()
 
 
 AUTH = {"Authorization": "Bearer testtoken"}
@@ -235,7 +232,7 @@ def test_pick_free_port_skips_reserved(monkeypatch):
 
     # Force the OS probe to propose 5000 twice, then 5001 — so the reservation is
     # the only thing that can make the two picks differ.
-    seq = iter([5000, 5000, 5001])
+    seq = iter([5000, 5000, 5001, 5000])
 
     class _FakeSock:
         def bind(self, _addr):
@@ -255,20 +252,6 @@ def test_pick_free_port_skips_reserved(monkeypatch):
         assert a == 5000 and b == 5001
         # Once released, the number is available again.
         ports.release_port(a)
-        c = iter([5000])
-        monkeypatch.setattr(
-            ports.socket,
-            "socket",
-            lambda *aa, **kk: type(
-                "S",
-                (),
-                {
-                    "bind": lambda self, _x: None,
-                    "getsockname": lambda self: ("127.0.0.1", next(c)),
-                    "close": lambda self: None,
-                },
-            )(),
-        )
         assert ports.pick_free_port() == 5000
     finally:
         ports._reserved.clear()
@@ -277,64 +260,17 @@ def test_pick_free_port_skips_reserved(monkeypatch):
 # ---------------------------------------------------------------------------
 # FIX for link #2: stop() now clears ssh_port so a stopped record can't alias.
 # ---------------------------------------------------------------------------
-def test_stop_clears_ssh_port(monkeypatch, tmp_path):
-    class _SyncThread:
-        def __init__(self, target=None, daemon=None, **_kw):
-            self._target = target
-
-        def start(self):
-            if self._target:
-                self._target()
-
-    class _Store:
-        def set_status(self, vm, status, error_reason=None):
-            vm.state = status
-            vm.error_reason = error_reason
-
-        def put(self, vm):
-            return None
-
-    monkeypatch.setattr(runner_mod.threading, "Thread", _SyncThread)
-    monkeypatch.setattr(settings, "VM_BASE_DIR", str(tmp_path), raising=False)
-
-    r = runner_mod.Runner(_Store(), "test-node")
-    vm = _vm("vm-stale", 5555)
-
-    r.stop(vm)
-
+@pytest.mark.parametrize("clear_port,expected", [(True, None), (False, 5555)])
+def test_stop_ssh_port_policy(
+    monkeypatch, tmp_path, memory_store, clear_port, expected
+):
+    monkeypatch.setattr(settings, "VM_BASE_DIR", str(tmp_path))
+    runner = runner_mod.Runner(memory_store, "test-node")
+    vm = _vm("vm-port", 5555)
+    vm.workdir = runner.workdir(vm.id)
+    runner.stop(vm, clear_port=clear_port)
     assert vm.state == VMState.stopped
-    # The stale port is gone — the stopped record can no longer point at whatever VM
-    # later binds 5555.
-    assert vm.ssh_port is None
-
-
-def test_reboot_keeps_ssh_port(monkeypatch, tmp_path):
-    """reboot passes clear_port=False so the restart's fresh port isn't clobbered."""
-
-    class _SyncThread:
-        def __init__(self, target=None, daemon=None, **_kw):
-            self._target = target
-
-        def start(self):
-            if self._target:
-                self._target()
-
-    class _Store:
-        def set_status(self, vm, status, error_reason=None):
-            vm.state = status
-
-        def put(self, vm):
-            return None
-
-    monkeypatch.setattr(runner_mod.threading, "Thread", _SyncThread)
-    monkeypatch.setattr(settings, "VM_BASE_DIR", str(tmp_path), raising=False)
-
-    r = runner_mod.Runner(_Store(), "test-node")
-    vm = _vm("vm-reboot", 5555)
-
-    r.stop(vm, clear_port=False)
-
-    assert vm.ssh_port == 5555
+    assert memory_store.get(vm.id).ssh_port == expected
 
 
 # ---------------------------------------------------------------------------

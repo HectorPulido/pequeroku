@@ -30,7 +30,7 @@ import posixpath
 import re
 import shlex
 
-from vm_manager.vm_client import VMPaths
+from .project import list_manifests, manifest_paths
 
 from .tools.base import Tool, truncate
 
@@ -114,31 +114,19 @@ class CustomTool(Tool):
         return truncate(out, from_tail=True) or "(no output)"
 
 
-def discover_custom_tools(config) -> list[CustomTool]:
+def discover_custom_tools(config, entries=None) -> list[CustomTool]:
     """Read ``/app/.pequenin/tools/<name>/tool.json`` from the VM (once per turn) and
     build a ``CustomTool`` for each valid manifest. Best-effort: invalid manifests are
     skipped, a VM error yields ``[]`` — never raises."""
     from .tools.vm import client_for_config
 
     client, cid = client_for_config(config)
-    if client is None:
+    if client is None or cid is None:
         return []
-    try:
-        entries = client.list_dirs(cid, VMPaths(paths=[CUSTOM_TOOLS_DIR], depth=2))
-    except Exception:
-        return []
-    if not isinstance(entries, list):
-        return []
-
-    tools: dict[str, CustomTool] = {}
-    for e in entries:
-        if not isinstance(e, dict):
-            continue
-        if e.get("name") != "tool.json" or e.get("path_type") != "file":
-            continue
-        path = str(e.get("path") or "")
-        if not path:
-            continue
+    if entries is None:
+        entries = list_manifests(config, CUSTOM_TOOLS_DIR)
+    tools = {}
+    for path in manifest_paths(entries, CUSTOM_TOOLS_DIR, "tool.json"):
         base_dir = posixpath.dirname(path)
         folder = posixpath.basename(base_dir)
         content = _read(client, cid, path)

@@ -2,6 +2,7 @@ import logging
 
 from django.contrib import admin
 from django.db import models
+from django.utils import timezone
 from django.utils.html import format_html, format_html_join
 from django.forms import Textarea
 from .models import (
@@ -10,6 +11,7 @@ from .models import (
     FileTemplate,
     FileTemplateItem,
     Node,
+    NodeReservation,
     ContainerType,
 )
 
@@ -40,10 +42,11 @@ class NodeAdmin(admin.ModelAdmin):
         if not obj:
             return "-"
 
-        node_score = obj.get_node_score()
-        running_containers = obj.get_running_containers()
-        free_vcpus, free_vram = obj.get_free_resources()
-        used_vcpus, used_vram = obj.get_used_resources()
+        usage = obj.usage()
+        node_score = usage.score()
+        running_containers = usage.running
+        free_vcpus, free_vram = usage.free()
+        used_vcpus, used_vram = usage.vcpus, usage.memory_mb
 
         rows = [
             ("Running containers", running_containers),
@@ -63,13 +66,81 @@ class NodeAdmin(admin.ModelAdmin):
         )
 
 
+@admin.register(NodeReservation)
+class NodeReservationAdmin(admin.ModelAdmin):
+    """Inspect uncertain requests. Removing a reviewed record sends no node commands."""
+
+    list_display = (
+        "id",
+        "node",
+        "operation",
+        "started_at",
+        "expires_at",
+        "remote_id",
+        "requested_by_id",
+        "plan_id",
+    )
+    list_filter = ("operation", "node")
+    search_fields = ("=id", "remote_id")
+    readonly_fields = (
+        "operation",
+        "started_at",
+        "requested_by_id",
+        "plan_id",
+        "remote_id",
+    )
+    actions = None
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return (
+            obj is not None
+            and obj.expires_at <= timezone.now()
+            and super().has_delete_permission(request, obj)
+        )
+
+
 @admin.register(Container)
 class ContainerAdmin(admin.ModelAdmin):
-    list_display = ("name", "node", "user", "status", "is_pool", "created_at")
-    list_filter = ("is_pool", "status")
+    list_display = (
+        "name",
+        "node",
+        "user",
+        "status",
+        "is_pool",
+        "created_at",
+        "delete_requested_at",
+        "delete_attempts",
+    )
+    list_filter = (
+        "is_pool",
+        "status",
+        ("delete_requested_at", admin.EmptyFieldListFilter),
+    )
+
+    def save_model(self, request, obj, form, change):
+        if not change:
+            return super().save_model(request, obj, form, change)
+        # Only write edited columns. Lifecycle fields can change during an edit.
+        columns = {field.name for field in obj._meta.concrete_fields if field.editable}
+        obj.save(update_fields=columns.intersection(form.changed_data))
+
+    def has_change_permission(self, request, obj=None):
+        if obj and obj.delete_requested_at:
+            return False
+        return super().has_change_permission(request, obj)
+
     readonly_fields = (
         "ai_logs",
         "extra_details",
+        "delete_requested_at",
+        "delete_attempts",
+        "control_until",
     )
 
     @admin.display(description="AI Logs")

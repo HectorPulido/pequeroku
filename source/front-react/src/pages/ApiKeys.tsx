@@ -1,6 +1,6 @@
 import { Code, Key, LongArrowDownLeft, Plus, Trash, WarningTriangle } from "iconoir-react";
 import type React from "react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import CopyButton from "@/components/ai/CopyButton";
 import Button from "@/components/Button";
@@ -69,10 +69,12 @@ const ApiKeys: React.FC = () => {
 	const [showRevoked, setShowRevoked] = useState(false);
 	const [snippetTab, setSnippetTab] = useState<SnippetKind>("claude");
 
+	const revision = useRef(0);
 	const refresh = useCallback(async () => {
+		const id = ++revision.current;
 		try {
 			const data = await listApiKeys();
-			setKeys(data);
+			if (id === revision.current) setKeys(data);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : "Unable to load API keys";
 			alertStore.push({ message, variant: "error" });
@@ -91,7 +93,13 @@ const ApiKeys: React.FC = () => {
 				setLoading(false);
 			}
 		};
-		void bootstrap();
+		let cancelled = false;
+		queueMicrotask(() => {
+			if (!cancelled) void bootstrap();
+		});
+		return () => {
+			cancelled = true;
+		};
 	}, [refresh]);
 
 	// The backend collapses scopes to their highest level (see APIKey.has_scope),
@@ -130,6 +138,7 @@ const ApiKeys: React.FC = () => {
 		}
 		try {
 			await revokeApiKey(key.id);
+			setNewKey((current) => (current?.id === key.id ? null : current));
 			await refresh();
 		} catch (error) {
 			const message = error instanceof Error ? error.message : "Unable to revoke API key";

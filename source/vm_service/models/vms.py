@@ -3,7 +3,7 @@ import os
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 import subprocess
 
 from pydantic import BaseModel, Field
@@ -38,32 +38,30 @@ class VMState(str, Enum):
     error = "error"
 
 
-class VMCreate(BaseModel):
-    vcpus: int = Field(
-        default=..., ge=1, le=os.cpu_count() or 64, json_schema_extra={"example": 2}
-    )
-    mem_mib: int = Field(default=..., ge=256, json_schema_extra={"example": 2})
-    disk_gib: int = Field(default=..., ge=5, json_schema_extra={"example": 10})
+class _Resources(BaseModel):
+    # Existing machines can move to a host with fewer cores. Only creation
+    # enforces the host's CPU count, not ensure or duplicate.
+    vcpus: Annotated[int, Field(ge=1, json_schema_extra={"example": 2})]
+    mem_mib: Annotated[int, Field(ge=256, json_schema_extra={"example": 2})]
+    disk_gib: Annotated[int, Field(ge=5, json_schema_extra={"example": 10})]
+
+
+class VMCreate(_Resources):
+    vcpus: Annotated[
+        int, Field(ge=1, le=os.cpu_count() or 64, json_schema_extra={"example": 2})
+    ]
     timeout_boot_s: int | None = Field(None, description="VM_TIMEOUT_BOOT_S Override")
 
 
-class VMEnsure(BaseModel):
+class VMEnsure(_Resources):
     """
     Idempotent rebuild payload. The orchestrator (Django) is the source of
     truth for VM specs; this lets it recreate a VMRecord that was lost from
     the Redis cache (e.g. after a vm-service restart without persistence).
     """
 
-    # No host-CPU cap here: ensure() faithfully restores specs the orchestrator
-    # already validated and persisted. The vm-service host running this may have
-    # fewer cores than the node the VM was originally created on, so capping by
-    # os.cpu_count() would wrongly reject a legitimate rebuild.
-    vcpus: int = Field(default=..., ge=1, json_schema_extra={"example": 2})
-    mem_mib: int = Field(default=..., ge=256, json_schema_extra={"example": 2})
-    disk_gib: int = Field(default=..., ge=5, json_schema_extra={"example": 10})
 
-
-class VMDuplicate(BaseModel):
+class VMDuplicate(_Resources):
     """Payload to clone an existing VM into a brand-new one.
 
     The new VM's disk is a copy of the source VM's qcow2 overlay, so the
@@ -73,9 +71,6 @@ class VMDuplicate(BaseModel):
     validated.
     """
 
-    vcpus: int = Field(default=..., ge=1, json_schema_extra={"example": 2})
-    mem_mib: int = Field(default=..., ge=256, json_schema_extra={"example": 2})
-    disk_gib: int = Field(default=..., ge=5, json_schema_extra={"example": 10})
     start: bool = Field(
         default=True, description="Boot the duplicate right after copying its disk"
     )
@@ -102,6 +97,7 @@ class VMRecord:
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     booted_at: float = field(default_factory=time.time)
+    ssh_ready_at: float | None = None
 
 
 class VMOut(BaseModel):
@@ -115,6 +111,7 @@ class VMOut(BaseModel):
     created_at: float
     updated_at: float
     booted_at: float | None
+    ssh_ready_at: float | None = None
     error_reason: str | None = None
 
     @staticmethod
@@ -132,4 +129,5 @@ class VMOut(BaseModel):
             updated_at=vm.updated_at,
             error_reason=vm.error_reason,
             booted_at=vm.booted_at,
+            ssh_ready_at=vm.ssh_ready_at,
         )

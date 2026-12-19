@@ -1,20 +1,23 @@
 from __future__ import annotations
 
+import logging
 import os
-import signal
 import threading
 import time
-import traceback
-
-import settings
-
-from qemu_manager.vm import start_vm
-from models import VMState, VMRecord
-
 from typing import TYPE_CHECKING
+
+import isolation
+import settings
+from models import VMRecord, VMState
+from qemu_manager.boot import BootAttempt, terminate_child
+from qemu_manager.process import check_disk_idle, read_pid, stop_process
+from qemu_manager.vm import start_vm
 
 if TYPE_CHECKING:
     from implementations import RedisStore
+
+
+logger = logging.getLogger(__name__)
 
 
 class Runner:
@@ -22,94 +25,96 @@ class Runner:
     def __init__(self, store: "RedisStore", node_name: str) -> None:
         self.node_name = node_name
         self.store = store
+        self._boots: dict[str, BootAttempt] = {}
+        self._registry = threading.Lock()
 
     def workdir(self, vm_id: str) -> str:
         base = os.path.join(settings.VM_BASE_DIR, "vms")
         os.makedirs(base, exist_ok=True)
+        if not vm_id or vm_id in (".", "..") or os.path.basename(vm_id) != vm_id:
+            raise ValueError("Invalid VM id")
         wd = os.path.join(base, vm_id)
-        os.makedirs(wd, exist_ok=True)
+        if os.path.islink(wd):
+            raise ValueError("Invalid VM directory")
+        os.makedirs(wd, mode=0o700, exist_ok=True)
         return wd
 
-    def start(self, vm: VMRecord) -> None:
-        # This is blocking
-        def _run():
-            try:
-                vm_ssh_user = settings.VM_SSH_USER
-                proc = start_vm(vm.workdir, vm.vcpus, vm.mem_mib, vm.disk_gib)
+    def _forget(self, vm_id: str, attempt: BootAttempt) -> None:
+        with self._registry:
+            if self._boots.get(vm_id) is attempt:
+                del self._boots[vm_id]
+
+    def start(self, vm: VMRecord) -> threading.Thread | None:
+        """Coalesce retries while the same VM is still booting."""
+        attempt = BootAttempt()
+        with self._registry:
+            if vm.id in self._boots:
+                return None
+            self._boots[vm.id] = attempt
+
+        try:
+            vm.booted_at = time.time()
+            vm.ssh_ready_at = None
+            vm.ssh_port = None
+            self.store.set_status(vm, VMState.provisioning)
+            thread = threading.Thread(
+                target=self._boot, args=(vm, attempt), daemon=True, name=f"boot-{vm.id}"
+            )
+            thread.start()
+            return thread
+        except Exception:
+            self._forget(vm.id, attempt)
+            raise
+
+    def _boot(self, vm: VMRecord, attempt: BootAttempt) -> None:
+        child = None
+        try:
+            proc = start_vm(
+                vm.workdir, vm.vcpus, vm.mem_mib, vm.disk_gib, attempt=attempt
+            )
+            with attempt.active():
+                child = attempt.child
                 vm.proc = proc
                 vm.ssh_port = proc.port_ssh
-                vm.ssh_user = vm_ssh_user
-
-                # start_vm already verified SSH reaches this VM's QEMU process.
+                vm.ssh_user = settings.VM_SSH_USER
+                vm.ssh_ready_at = time.time()
                 self.store.set_status(vm, VMState.running)
-            except Exception as e:  # pylint: disable=broad-except
-                # Surface the reason: this used to be swallowed into error_reason
-                # with no log, so a failed VM showed "error" with nothing in the logs.
-                print(f"[vm_service] start_vm FAILED for vm={vm.id}: {e!r}")
-                traceback.print_exc()
-                self.store.set_status(vm, VMState.error, error_reason=str(e))
-            finally:
-                self.store.put(vm)
+        except Exception as exc:
+            with attempt.lock:
+                if not attempt.cancelled.is_set():
+                    logger.exception("Boot failed for VM %s", vm.id)
+                    self.store.set_status(vm, VMState.error, error_reason=str(exc))
+        finally:
+            self._forget(vm.id, attempt)
+            if child is not None:
+                # Only the parent can reap QEMU when the guest powers off or
+                # another process stops it. Drain the pipe outside all locks.
+                # A late exit must never write to a replacement VM's record.
+                with child:
+                    if child.stdout is not None:
+                        while child.stdout.read(65536):
+                            pass
 
-        threading.Thread(target=_run, daemon=True).start()
-        vm.booted_at = time.time()
-        self.store.put(vm)
+    def _cancel_boot(self, vm_id: str) -> None:
+        with self._registry:
+            attempt = self._boots.get(vm_id)
+        if attempt is not None:
+            child = attempt.cancel()
+            self._forget(vm_id, attempt)
+            if child is not None:
+                terminate_child(child)
 
     @staticmethod
     def _clean_up(vm: VMRecord):
-        for pth in [
-            os.path.join(vm.workdir, "disk.qcow2"),
-            os.path.join(vm.workdir, "seed.iso"),
-            os.path.join(vm.workdir, "console.log"),
-            os.path.join(vm.workdir, "qemu.pid"),
-            os.path.join(vm.workdir, "user-data"),
-            os.path.join(vm.workdir, "meta-data"),
-            os.path.join(vm.workdir, "seed.iso.spec"),
-        ]:
+        for name in isolation.VM_FILES:
             try:
-                if os.path.exists(pth):
-                    os.remove(pth)
-            except Exception:
-                pass
-
-    @staticmethod
-    def _kill_by_pid(pid):
+                os.remove(os.path.join(vm.workdir, name))
+            except FileNotFoundError:
+                continue
         try:
-            os.killpg(pid, signal.SIGTERM)
-            time.sleep(1.0)
-        except Exception:
+            os.rmdir(vm.workdir)
+        except FileNotFoundError:
             pass
-        try:
-            os.killpg(pid, signal.SIGKILL)
-        except Exception:
-            pass
-
-    @staticmethod
-    def _kill_by_popen(vm):
-        try:
-            p = vm.proc.proc
-            if p:
-                p.terminate()
-                try:
-                    p.wait(timeout=5)
-                except Exception:
-                    p.kill()
-        except Exception:
-            pass
-
-    @staticmethod
-    def _try_to_get_pid(vm: VMRecord):
-        vm_base_dir = settings.VM_BASE_DIR or ""
-        pidfile = os.path.join(vm_base_dir, "vms", vm.id, "qemu.pid")
-
-        pid = None
-        if os.path.exists(pidfile):
-            try:
-                with open(pidfile, "r", encoding="utf-8") as f:
-                    pid = int((f.read() or "0").strip())
-            except Exception:
-                pid = None
-        return pid, pidfile
 
     @staticmethod
     def _drop_ssh_state(vm_id: str) -> None:
@@ -120,51 +125,56 @@ class Runner:
         the same loopback port — making a port collision persist even after it is
         corrected. Lazy-imported to avoid an import cycle with ``implementations``.
         """
-        try:
-            from implementations import ssh_pool, preview_pool, ssh_cache
+        from implementations import preview_pool, ssh_cache, ssh_pool
 
-            ssh_pool.drop_pool(vm_id)
-            preview_pool.drop_preview_pool(vm_id)
-            ssh_cache.clear_cache(vm_id)
-        except Exception:
-            pass
+        for drop in (
+            ssh_pool.drop_pool,
+            preview_pool.drop_preview_pool,
+            ssh_cache.clear_cache,
+        ):
+            try:
+                drop(vm_id)
+            except Exception:
+                logger.warning(
+                    "SSH cleanup failed for %s in %s",
+                    vm_id,
+                    drop.__name__,
+                    exc_info=True,
+                )
 
     def stop(
         self, vm: VMRecord, cleanup_disks: bool = False, clear_port: bool = True
     ) -> None:
-        def _run():
-            try:
-                pid, pidfile = self._try_to_get_pid(vm)
+        """Finish cleanup before the API permits a new boot of this VM."""
+        try:
+            self._cancel_boot(vm.id)
+            expected = os.path.join(settings.VM_BASE_DIR, "vms", vm.id)
+            if (
+                vm.workdir != expected
+                or os.path.basename(vm.id) != vm.id
+                or vm.id in ("", ".", "..")
+            ):
+                raise ValueError("Invalid VM directory")
+            isolation.validate_files(expected)
+            pidfile = os.path.join(expected, "qemu.pid")
+            pid = read_pid(pidfile)
+            if pid is not None:
+                stop_process(pid, pidfile)
+            elif vm.proc and vm.proc.proc is not None:
+                terminate_child(vm.proc.proc)
 
-                if pid:
-                    self._kill_by_pid(pid)
-                elif vm.proc and getattr(vm.proc, "proc", None):
-                    self._kill_by_popen(vm)
-
-                if cleanup_disks:
-                    self._clean_up(vm)
-
+            check_disk_idle(expected)
+            self._drop_ssh_state(vm.id)
+            if clear_port:
+                vm.ssh_port = None
+            if cleanup_disks:
+                self._clean_up(vm)
+            else:
                 try:
-                    if os.path.exists(pidfile):
-                        os.remove(pidfile)
-                except Exception:
+                    os.remove(pidfile)
+                except FileNotFoundError:
                     pass
-
-                self._drop_ssh_state(vm.id)
-
-                # Clear the stale ssh_port so this stopped record can never alias
-                # onto another VM that later binds the same port. Skipped on reboot,
-                # whose immediate restart re-picks a fresh port on the same vm object
-                # (nulling it here could clobber that new port).
-                if clear_port:
-                    vm.ssh_port = None
-
-                self.store.set_status(vm, VMState.stopped)
-            except Exception as e:  # pylint: disable=broad-except
-                print(f"[vm_service] stop FAILED for vm={vm.id}: {e!r}")
-                traceback.print_exc()
-                self.store.set_status(vm, VMState.error, error_reason=str(e))
-            finally:
-                self.store.put(vm)
-
-        threading.Thread(target=_run, daemon=True).start()
+            self.store.set_status(vm, VMState.stopped)
+        except Exception as exc:
+            logger.exception("Shutdown failed for VM %s", vm.id)
+            self.store.set_status(vm, VMState.error, error_reason=str(exc))

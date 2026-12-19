@@ -1,23 +1,40 @@
+"""Bidirectional terminal. Only the event loop writes to the websocket."""
+
 import asyncio
+import logging
 import socket
 import threading
-import collections
+from collections import deque
+from contextlib import suppress
 
-from fastapi import WebSocket
 import paramiko
+from fastapi import WebSocket
 
 from models import VMRecord
-from qemu_manager.ssh_peer import VMIdentityMismatch
 from .ssh_cache import generate_console
 
-# How many output frames may be in flight (scheduled on the loop but not yet sent)
-# before the reader thread waits for the oldest to drain. Bounds memory while still
-# letting reads and sends pipeline instead of round-tripping per frame.
+logger = logging.getLogger(__name__)
 _MAX_INFLIGHT = 32
-# Read window. TUIs (opencode, vim, htop) repaint in large bursts; a bigger window
-# pulls a redraw in fewer recv() calls.
 _RECV_CHUNK = 32768
 _MAX_FRAME = 262144
+_MAX_PENDING = 1024 * 1024
+
+# Input consists of keystrokes or a (columns, rows) resize request.
+Input = bytes | tuple[int, int]
+
+
+def _read_frame(chan: paramiko.Channel) -> bytes:
+    """Combine buffered redraws without delaying small echoes."""
+    data = bytearray(chan.recv(_RECV_CHUNK))
+    while data and len(data) < _MAX_FRAME and chan.recv_ready():
+        try:
+            more = chan.recv(min(_RECV_CHUNK, _MAX_FRAME - len(data)))
+        except socket.timeout:
+            break
+        if not more:
+            break
+        data.extend(more)
+    return bytes(data)
 
 
 class TTYBridge:
@@ -27,130 +44,103 @@ class TTYBridge:
         vm: VMRecord,
         loop: asyncio.AbstractEventLoop | None = None,
     ) -> None:
-        self.ws: WebSocket = ws
-        self.vm: VMRecord = vm
-        self.cli: paramiko.SSHClient | None = None
-        self.chan: paramiko.Channel | None = None
-        self._alive: bool = False
-        # Event loop that owns `ws`; reader thread schedules sends here instead of
-        # spinning up a throwaway loop per chunk (asyncio.run was the main bottleneck).
-        self.loop: asyncio.AbstractEventLoop = loop or asyncio.get_event_loop()
-        # Input that arrives before the upstream shell exists is buffered here and
-        # flushed once the channel is ready, so callers never need to guess a delay
-        # before sending the first command.
+        self.ws = ws
+        self.vm = vm
+        self.loop = loop or asyncio.get_running_loop()
+        self._closed = threading.Event()
         self._lock = threading.Lock()
-        self._pending: list[bytes | str] = []
-        self._ready: bool = False
+        self._chan: paramiko.Channel | None = None
+        self._pending: list[Input] = []
+        self._pending_size = 0
 
-    def start(self) -> None:
-        def _run():
-            try:
-                cli, chan = generate_console(self.vm)
-                self.cli = cli
-                self.chan = chan
-                self._alive = True
+    def start(self) -> threading.Thread:
+        worker = threading.Thread(
+            target=self._run, daemon=True, name=f"tty-{self.vm.id}"
+        )
+        worker.start()
+        return worker
 
-                # Flush anything that was sent while the shell was still starting.
-                # Done inside the lock so a concurrent send() can't overtake the
-                # buffered items and reorder input.
-                with self._lock:
-                    self._ready = True
-                    for payload in self._pending:
-                        try:
-                            chan.send(payload)
-                        except Exception:
-                            break
-                    self._pending = []
-
-                # Frames scheduled on the loop but not yet flushed. Ordering is
-                # preserved because run_coroutine_threadsafe schedules FIFO.
-                inflight: "collections.deque[asyncio.Future]" = collections.deque()
-
-                # `chan` has a small read timeout (set in generate_console), so recv()
-                # returns the instant data arrives and otherwise wakes every ~0.2s just
-                # to re-check `_alive`. No busy-poll, no fixed latency on the echo.
-                while self._alive and not chan.closed:
-                    try:
-                        data = chan.recv(_RECV_CHUNK)
-                    except socket.timeout:
-                        continue
-                    except Exception:
-                        break
-                    if not data:
-                        break
-
-                    # Coalesce whatever is already buffered into a single frame so
-                    # large redraws (`clear`, TUIs) ship in one send. recv_ready() is
-                    # non-blocking, so this never adds latency for small echoes.
-                    try:
-                        while chan.recv_ready() and len(data) < _MAX_FRAME:
-                            more = chan.recv(_RECV_CHUNK)
-                            if not more:
-                                break
-                            data += more
-                    except Exception:
-                        pass
-
-                    # Binary frame (no base64): saves 33% size + encode/decode CPU on
-                    # the hot output path.
-                    fut = asyncio.run_coroutine_threadsafe(
-                        self.ws.send_bytes(bytes(data)), self.loop
+    def _run(self) -> None:
+        cli = chan = None
+        code = 1000
+        try:
+            cli, chan = generate_console(self.vm)
+            with self._lock:
+                # A late connection must never replay input after disconnect.
+                for item in self._pending:
+                    if self._closed.is_set():
+                        return
+                    self._write(chan, item)
+                self._pending.clear()
+                self._chan = chan
+            self._forward(chan)
+        except Exception:
+            code = 1011
+            if not self._closed.is_set():
+                logger.warning(
+                    "Terminal disconnected for %s", self.vm.id, exc_info=True
+                )
+        finally:
+            for resource in (chan, cli):
+                if resource is not None:
+                    with suppress(Exception):
+                        resource.close()
+            if not self._closed.is_set():
+                self.close()
+                if not self.loop.is_closed():
+                    asyncio.run_coroutine_threadsafe(
+                        self.ws.close(code=code), self.loop
                     )
-                    inflight.append(fut)
 
-                    # Reap finished sends without blocking, so reads and sends pipeline.
-                    while inflight and inflight[0].done():
-                        inflight.popleft()
-
-                    # Backpressure: if the loop falls behind, wait for the oldest frame.
-                    if len(inflight) >= _MAX_INFLIGHT:
-                        try:
-                            inflight.popleft().result()
-                        except Exception:
-                            break
-                self._alive = False
-            except VMIdentityMismatch:
-                asyncio.run_coroutine_threadsafe(self.ws.close(code=1011), self.loop)
-            finally:
-                try:
-                    if self.chan and not self.chan.closed:
-                        self.chan.close()
-                except Exception:
-                    pass
-                # Close the terminal's dedicated SSH connection so it does not
-                # linger after the websocket goes away.
-                try:
-                    if self.cli is not None:
-                        self.cli.close()
-                except Exception:
-                    pass
-
-        threading.Thread(target=_run, daemon=True).start()
+    def _forward(self, chan: paramiko.Channel) -> None:
+        inflight = deque()
+        while not self._closed.is_set():
+            try:
+                data = _read_frame(chan)
+            except socket.timeout:
+                continue
+            if not data:
+                break
+            inflight.append(
+                asyncio.run_coroutine_threadsafe(self.ws.send_bytes(data), self.loop)
+            )
+            while inflight and (inflight[0].done() or len(inflight) >= _MAX_INFLIGHT):
+                inflight.popleft().result(timeout=30)
+        # Deliver the last output before signaling EOF.
+        for sent in inflight:
+            sent.result(timeout=30)
 
     @staticmethod
-    def _to_payload(data: bytes | str) -> bytes | str:
-        if isinstance(data, (bytes, bytearray)):
-            return bytes(data)
+    def _write(chan: paramiko.Channel, item: Input) -> None:
+        if isinstance(item, tuple):
+            # Decorated bound method. Pyrefly infers an unbound callable.
+            # pyrefly: ignore [missing-argument]
+            chan.resize_pty(width=item[0], height=item[1])
+        else:
+            chan.sendall(item)
 
-        s = data.strip()
-        if s == "ctrlc":
-            return b"\x03"
-        if s == "ctrld":
-            return b"\x04"
-        # Send as-is (no forced newline)
-        return data
+    def _submit(self, item: Input) -> None:
+        # Serialize writes with the initial drain. Paramiko may block, so this
+        # runs off the event loop even when the channel is already available.
+        with self._lock:
+            if self._closed.is_set():
+                return
+            if self._chan is None:
+                self._pending_size += len(item)
+                if self._pending_size > _MAX_PENDING or len(self._pending) >= 4096:
+                    raise BufferError("Terminal input queue full")
+                self._pending.append(item)
+            else:
+                self._write(self._chan, item)
 
     async def send(self, data: bytes | str) -> None:
-        payload = self._to_payload(data)
+        if isinstance(data, str):
+            data = {"ctrlc": b"\x03", "ctrld": b"\x04"}.get(data.strip(), data.encode())
+        if data:
+            await asyncio.to_thread(self._submit, data)
 
-        # If the shell channel is not ready yet, buffer instead of dropping. The lock
-        # closes the race against the reader thread flipping `_ready` and draining.
-        with self._lock:
-            if not self._ready or not self.chan or self.chan.closed:
-                self._pending.append(payload)
-                return
-
-        self.chan.send(payload)
+    async def resize(self, width: int, height: int) -> None:
+        await asyncio.to_thread(self._submit, (width, height))
 
     def close(self) -> None:
-        self._alive = False
+        self._closed.set()

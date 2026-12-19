@@ -11,15 +11,16 @@ const ToolActivity: React.FC<ToolActivityProps> = ({ part }) => {
 	const [open, setOpen] = useState(false);
 	const running = part.status === "running";
 	const hasArgs = part.args !== undefined && part.args !== null;
-	const argsText = hasArgs
-		? (() => {
-				try {
-					return JSON.stringify(part.args, null, 2);
-				} catch {
-					return String(part.args);
-				}
-			})()
-		: "";
+	const argsText =
+		open && hasArgs
+			? (() => {
+					try {
+						return JSON.stringify(part.args, null, 2);
+					} catch {
+						return String(part.args);
+					}
+				})()
+			: "";
 
 	return (
 		<div className="overflow-hidden rounded-lg border border-gray-800 bg-[#0d1117]">
@@ -28,14 +29,16 @@ const ToolActivity: React.FC<ToolActivityProps> = ({ part }) => {
 				onClick={() => setOpen((prev) => !prev)}
 				className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-gray-300 transition hover:bg-white/5"
 			>
-				{running ? (
+				{part.status === "interrupted" ? (
+					<span className="text-xs text-amber-400">Interrupted</span>
+				) : running ? (
 					<span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border border-indigo-400 border-t-transparent" />
 				) : (
 					<Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
 				)}
 				<Tools className="h-3.5 w-3.5 shrink-0 text-gray-500" />
 				<span className="truncate">
-					{running ? "Using" : "Result from"}{" "}
+					{running ? "Using" : part.status === "interrupted" ? "Stopped" : "Result from"}{" "}
 					<span className="font-mono text-indigo-300">{part.name}</span>
 				</span>
 				<NavArrowDown

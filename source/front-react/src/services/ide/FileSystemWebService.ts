@@ -1,6 +1,7 @@
 import { USE_MOCKS } from "@/config";
 import { FSWS } from "@/constants";
 import { MockFileSystemWebService } from "@/mocks/ide";
+import { SocketConnection } from "./SocketConnection";
 
 type OkMessage = {
 	event: "ok";
@@ -43,118 +44,58 @@ export interface FileSystemSearchOptions {
 	caseSensitive?: boolean;
 }
 
-class FileSystemWebService {
-	private readonly url: string;
-	private ws: WebSocket | null = null;
+export class FileSystemWebService {
+	private readonly connection: SocketConnection;
+	private readonly broadcasts = new Map<string, number>();
 	private nextId = 1;
 	private pending = new Map<number, PendingRequest>();
 	private broadcastListeners = new Set<(message: BroadcastMessage) => void>();
 	public readonly revs = new Map<string, number>();
-	private reconnectTimer: number | null = null;
-	private reconnectAttempts = 0;
-	private manualClose = false;
-
 	constructor(containerPk: string) {
 		const proto = location.protocol === "https:" ? "wss" : "ws";
-		this.url = `${proto}://${location.host}/ws/fs/${containerPk}/`;
-		this.openSocket();
+		this.connection = new SocketConnection(`${proto}://${location.host}/ws/fs/${containerPk}/`, {
+			message: (event) => this.receive(event),
+			closed: (error) => this.failAllPending(error),
+		});
 	}
-
-	private openSocket() {
-		if (this.ws) {
-			const state = this.ws.readyState;
-			if (
-				state === WebSocket.OPEN ||
-				state === WebSocket.CONNECTING ||
-				state === WebSocket.CLOSING
-			) {
+	private receive(event: MessageEvent) {
+		try {
+			const parsed: WsMessage | null = JSON.parse(event.data);
+			if (!parsed || typeof parsed !== "object") {
 				return;
 			}
-		}
-		this.manualClose = false;
-		this.clearReconnectTimer();
-		this.ws = new WebSocket(this.url);
 
-		this.ws.onopen = () => {
-			console.log("FS WS connected");
-			this.reconnectAttempts = 0;
-		};
+			const eventType = "event" in parsed ? parsed.event : undefined;
 
-		this.ws.onmessage = (event) => {
-			try {
-				const parsed: WsMessage | null = JSON.parse(event.data);
-				if (!parsed || typeof parsed !== "object") {
-					return;
+			if (eventType === "ok") {
+				const reqId = "req_id" in parsed ? Number(parsed.req_id) : Number.NaN;
+				const pendingRequest = Number.isFinite(reqId) ? this.takePending(reqId) : undefined;
+				if (pendingRequest) {
+					const okMessage = parsed as OkMessage;
+					this.trackRevisionFromResponse(pendingRequest.action, pendingRequest.payload, okMessage);
+					pendingRequest.resolve(okMessage.data);
 				}
-
-				const eventType = "event" in parsed ? parsed.event : undefined;
-
-				if (eventType === "ok") {
-					const reqId = "req_id" in parsed ? Number(parsed.req_id) : Number.NaN;
-					const pendingRequest = Number.isFinite(reqId) ? this.takePending(reqId) : undefined;
-					if (pendingRequest) {
-						const okMessage = parsed as OkMessage;
-						this.trackRevisionFromResponse(
-							pendingRequest.action,
-							pendingRequest.payload,
-							okMessage,
-						);
-						pendingRequest.resolve(okMessage.data);
-					}
-					return;
-				}
-
-				if (eventType === "error") {
-					const reqId = "req_id" in parsed ? Number(parsed.req_id) : Number.NaN;
-					const pendingRequest = Number.isFinite(reqId) ? this.takePending(reqId) : undefined;
-					if (pendingRequest) {
-						const rawError = (parsed as ErrorMessage).error;
-						const message = typeof rawError === "string" ? rawError : "WS error";
-						pendingRequest.reject(new Error(message));
-					}
-					return;
-				}
-
-				const broadcast = parsed as BroadcastMessage;
-				this.trackRevisionFromBroadcast(broadcast);
-				this.emitBroadcast(broadcast);
-			} catch (err) {
-				console.error("FS WS parse error:", err);
+				return;
 			}
-		};
 
-		this.ws.onerror = (e) => {
-			console.error("FS WS error:", e);
-		};
-
-		this.ws.onclose = () => {
-			this.ws = null;
-			this.failAllPending(new Error("filesystem websocket closed"));
-			if (!this.manualClose) {
-				this.scheduleReconnect();
+			if (eventType === "error") {
+				const reqId = "req_id" in parsed ? Number(parsed.req_id) : Number.NaN;
+				const pendingRequest = Number.isFinite(reqId) ? this.takePending(reqId) : undefined;
+				if (pendingRequest) {
+					const rawError = (parsed as ErrorMessage).error;
+					const message = typeof rawError === "string" ? rawError : "WS error";
+					pendingRequest.reject(new Error(message));
+				}
+				return;
 			}
-		};
-	}
 
-	private scheduleReconnect() {
-		if (this.manualClose || this.reconnectTimer != null) {
-			return;
-		}
-		const delay = Math.min(1000 * 2 ** this.reconnectAttempts, 5000);
-		this.reconnectAttempts += 1;
-		this.reconnectTimer = window.setTimeout(() => {
-			this.reconnectTimer = null;
-			this.openSocket();
-		}, delay);
-	}
-
-	private clearReconnectTimer() {
-		if (this.reconnectTimer != null) {
-			clearTimeout(this.reconnectTimer);
-			this.reconnectTimer = null;
+			const broadcast = parsed as BroadcastMessage;
+			this.trackRevisionFromBroadcast(broadcast);
+			this.emitBroadcast(broadcast);
+		} catch (err) {
+			console.error("FS WS parse error:", err);
 		}
 	}
-
 	// Remove a pending request and cancel its timeout timer in one step, so a
 	// settled request never leaves its timer running until callTimeoutMs.
 	private takePending(reqId: number): PendingRequest | undefined {
@@ -198,11 +139,15 @@ class FileSystemWebService {
 		}
 		const rawPath = "path" in payload ? payload.path : undefined;
 		const path = typeof rawPath === "string" ? rawPath : "";
-		const prevRev = this.revs.get(path) ?? 0;
+		const prevRev = typeof payload.prev_rev === "number" ? payload.prev_rev : this.revs.get(path);
+		const latest = Math.max(this.broadcasts.get(path) ?? 0, this.revs.get(path) ?? 0);
+		if (prevRev !== undefined && latest > prevRev)
+			throw new Error("File changed elsewhere. Copy your edits and reopen the file before saving.");
+
 		return {
 			...payload,
 			...(path ? { path } : {}),
-			prev_rev: prevRev,
+			prev_rev: prevRev ?? 0,
 		};
 	}
 
@@ -211,12 +156,8 @@ class FileSystemWebService {
 		payload: Record<string, unknown>,
 		originalAction: string,
 	): Promise<T> {
-		if (!this.ws) {
-			return Promise.reject(new Error("filesystem websocket not available"));
-		}
 		const req_id = this.nextId++;
-		const msg = { action, req_id, ...payload };
-		this.ws.send(JSON.stringify(msg));
+		const msg = { ...payload, action, req_id };
 		return new Promise<T>((resolve, reject) => {
 			// The timer only fires if the request is still unsettled when it
 			// elapses; takePending() clears it on a normal ok/error response.
@@ -233,68 +174,33 @@ class FileSystemWebService {
 				payload,
 				timer,
 			});
+			try {
+				if (!this.connection.send(JSON.stringify(msg)))
+					throw new Error("File service disconnected.");
+			} catch (error) {
+				this.takePending(req_id);
+				reject(error);
+			}
 		});
 	}
-
-	private waitOpenAndCall<T>(
+	public async call<T = unknown>(
 		action: string,
-		payload: Record<string, unknown>,
-		originalAction: string,
+		payload: Record<string, unknown> = {},
 	): Promise<T> {
-		this.openSocket();
-		return new Promise<T>((resolve, reject) => {
-			const tryResolve = () => {
-				if (!this.ws) {
-					this.openSocket();
-					return;
-				}
-				if (this.ws.readyState !== WebSocket.OPEN) {
-					return;
-				}
-				clearInterval(intervalId);
-				clearTimeout(timeoutId);
-				this.callInternal<T>(action, payload, originalAction).then(resolve).catch(reject);
-			};
-
-			const intervalId = setInterval(tryResolve, FSWS.waitOpenIntervalMs);
-			const timeoutId = setTimeout(() => {
-				clearInterval(intervalId);
-				reject(new Error(`timeout waiting WS open for ${originalAction}`));
-			}, FSWS.openTimeoutMs);
-			this.openSocket();
-			tryResolve();
-		});
+		if (!this.connection.isOpen()) await this.connection.waitOpen(FSWS.openTimeoutMs);
+		const normalized = FileSystemWebService.normalizeAction(action);
+		return this.callInternal<T>(normalized, this.preparePayload(normalized, payload), action);
 	}
-
-	public call<T = unknown>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
-		const normalizedAction = FileSystemWebService.normalizeAction(action);
-		const preparedPayload = this.preparePayload(normalizedAction, payload);
-		this.openSocket();
-		if (!this.ws) {
-			return Promise.reject(new Error("filesystem websocket not initialized"));
-		}
-		if (this.ws.readyState !== WebSocket.OPEN) {
-			return this.waitOpenAndCall<T>(normalizedAction, preparedPayload, action);
-		}
-		return this.callInternal<T>(normalizedAction, preparedPayload, action);
+	reconnect() {
+		this.connection.reconnect();
 	}
-
 	public close() {
-		this.manualClose = true;
-		this.clearReconnectTimer();
+		this.connection.close();
 		this.broadcastListeners.clear();
 		this.failAllPending(new Error("filesystem websocket closed"));
 		this.revs.clear();
-		if (this.ws) {
-			try {
-				this.ws.close();
-			} catch (error) {
-				console.error("FS WS close error:", error);
-			}
-		}
-		this.ws = null;
+		this.broadcasts.clear();
 	}
-
 	public onBroadcast(listener: (message: BroadcastMessage) => void): () => void {
 		this.broadcastListeners.add(listener);
 		return () => {
@@ -339,6 +245,7 @@ class FileSystemWebService {
 
 		if (explicitRev != null) {
 			this.revs.set(targetPath, explicitRev);
+			this.broadcasts.delete(targetPath);
 		}
 	}
 
@@ -347,7 +254,7 @@ class FileSystemWebService {
 		if (explicitRev == null) return;
 		const path = FileSystemWebService.extractPath(message);
 		if (!path) return;
-		this.revs.set(path, explicitRev);
+		this.broadcasts.set(path, explicitRev);
 	}
 
 	private static extractRev(input: Record<string, unknown>): number | null {

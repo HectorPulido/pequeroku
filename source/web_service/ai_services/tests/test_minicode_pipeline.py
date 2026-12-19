@@ -24,7 +24,7 @@ class _FakeLLM:
 
 
 class _FakeAgent:
-    def __init__(self, config, llm, session=None, **kwargs):
+    def __init__(self, config, llm, session, **kwargs):
         self.session = session
 
     def run(self):
@@ -168,8 +168,9 @@ async def test_run_pipeline_reports_agent_error_as_text(monkeypatch):
     )
     # the turn never crashes: the error is surfaced as the assistant message
     assert messages[-1]["role"] == "assistant"
-    assert "kaboom" in messages[-1]["content"]
-    assert errs and "kaboom" in errs[0]
+    assert "kaboom" not in messages[-1]["content"]
+    assert "Error" in messages[-1]["content"]
+    assert errs == [messages[-1]["content"]]
 
 
 class _RichAgent:
@@ -285,3 +286,107 @@ def test_agent_info_model_reads_config_and_falls_back(monkeypatch):
 
     monkeypatch.setattr(pipeline, "_read_ai_config", boom)
     assert pipeline.agent.model == pipeline._DEFAULT_MODEL
+
+
+async def test_streaming_batches_flush_before_tool_and_release_connections(monkeypatch):
+    from unittest.mock import Mock
+    from ai_services.minicode.events import (
+        AssistantTextStart,
+        AssistantTextDelta,
+        AssistantTextEnd,
+    )
+    from ai_services.minicode.config import Config
+
+    config = Config("", "", "actual-model")
+    shared = Mock()
+    config.mcp_tools = [SimpleNamespace(_client=shared)] * 2
+    config._vm_client = Mock()
+    model = Mock()
+    monkeypatch.setattr(pipeline, "_build_config", lambda *args: config)
+    monkeypatch.setattr(pipeline, "LLM", lambda c: model)
+
+    class Burst(_FakeAgent):
+        def run(self):
+            yield AssistantTextStart()
+            for _ in range(200):
+                yield AssistantTextDelta("x")
+            yield AssistantTextEnd()
+            yield ToolCallStarted("read", {"filePath": "x"})
+            self.session.add_assistant("x" * 200, [])
+            return "x" * 200
+
+    monkeypatch.setattr(pipeline, "Agent", Burst)
+    events = []
+
+    async def mark(text="", **kw):
+        events.append(text)
+
+    messages, usage = await pipeline.run_pipeline("q", [], None, mark, mark, mark, mark)
+    assert events[0:2] == ["", "x"] and events[-1] == "read"
+    assert "".join(events[1:-2]) == events[-2] == messages[-1]["content"]
+    assert len(events) < 50 and usage.model == "actual-model"
+    for client in (shared, model, config._vm_client.session):
+        client.close.assert_called_once()
+
+
+async def test_cancel_during_callback_prevents_execution_and_closes_worker(monkeypatch):
+    import asyncio, threading
+    import pytest
+
+    started = asyncio.Event()
+    closed = threading.Event()
+    executed = []
+
+    class Fake(_FakeAgent):
+        def run(self):
+            try:
+                yield ToolCallStarted("write", {})
+                executed.append(True)
+                return "unexpected"
+            finally:
+                closed.set()
+
+    monkeypatch.setattr(pipeline, "_read_ai_config", _fake_config)
+    monkeypatch.setattr(pipeline, "LLM", _FakeLLM)
+    monkeypatch.setattr(pipeline, "Agent", Fake)
+
+    async def block(*args, **kw):
+        started.set()
+        await asyncio.Event().wait()
+
+    task = asyncio.create_task(
+        pipeline.run_pipeline("q", [], None, block, block, block, block)
+    )
+    await asyncio.wait_for(started.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await asyncio.to_thread(closed.wait, 2)
+    assert not executed
+
+
+async def test_partial_model_error_finishes_text_without_leaking_error(monkeypatch):
+    from ai_services.minicode.events import AssistantTextStart, AssistantTextDelta
+
+    class Broken(_FakeAgent):
+        def run(self):
+            yield AssistantTextStart()
+            yield AssistantTextDelta("a")
+            yield AssistantTextDelta("b")
+            raise RuntimeError("private provider data")
+
+    monkeypatch.setattr(pipeline, "_read_ai_config", _fake_config)
+    monkeypatch.setattr(pipeline, "LLM", _FakeLLM)
+    monkeypatch.setattr(pipeline, "Agent", Broken)
+    finished = []
+
+    async def finish(text):
+        finished.append(text)
+
+    async def noop(*a, **kw):
+        pass
+
+    messages, _ = await pipeline.run_pipeline("q", [], None, noop, noop, noop, finish)
+    assert finished == ["ab", messages[-1]["content"]]
+    assert "private" not in repr(messages)
+    assert messages[-2]["content"] == "ab"

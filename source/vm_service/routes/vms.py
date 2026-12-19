@@ -1,67 +1,65 @@
 from __future__ import annotations
 
+import asyncio
 import os
-import shutil
-import threading
-import uuid
 import shlex
+import shutil
+import uuid
+from weakref import WeakValueDictionary
 
-from zipfile import error
-
-from fastapi import HTTPException, Depends, APIRouter, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response, StreamingResponse
 
-from implementations.read_from_vm import list_dirs
+import isolation
 import settings
-
-from models import (
-    VMState,
-    VMCreate,
-    VMEnsure,
-    VMDuplicate,
-    VMOut,
-    VMAction,
-    VMRecord,
-    VMUploadFiles,
-    ElementResponse,
-    ListDirItem,
-    VMPath,
-    VMPaths,
-    FileContent,
-    VMSh,
-    SearchHit,
-    SearchRequest,
-    VMShResponse,
-    StartProcessRequest,
-    ProcessStatusRequest,
-    ProcessRef,
-    StartProcessResponse,
-    ProcessStatusResponse,
-    ProcessActionResponse,
-    ListeningPort,
-    VMProxyRequest,
-    VMProxyResponse,
-)
-
 from implementations import (
     RedisStore,
     Runner,
-    send_files,
-    read_file,
     create_dir,
     download_file,
     download_folder,
-    start_process,
-    process_status,
-    stop_process,
     listening_ports,
+    process_status,
     proxy_request,
     proxy_request_stream,
+    read_file,
+    send_files,
+    start_process,
+    stop_process,
 )
-
+from implementations.read_from_vm import list_dirs
 from implementations.ssh_cache import exec_and_close, exec_and_close_status
 from implementations.ssh_pool import borrow
 from middleware import verify_bearer_token
+from qemu_manager.process import DiskInUse, check_disk_idle, pid_alive, read_pid
+from models import (
+    ElementResponse,
+    FileContent,
+    ListDirItem,
+    ListeningPort,
+    ProcessActionResponse,
+    ProcessRef,
+    ProcessStatusRequest,
+    ProcessStatusResponse,
+    SearchHit,
+    SearchRequest,
+    StartProcessRequest,
+    StartProcessResponse,
+    VMAction,
+    VMCreate,
+    VMDuplicate,
+    VMEnsure,
+    VMOut,
+    VMPath,
+    VMPaths,
+    VMProxyRequest,
+    VMProxyResponse,
+    VMRecord,
+    VMSh,
+    VMShResponse,
+    VMState,
+    VMUploadFiles,
+)
 
 store = RedisStore(settings.REDIS_URL, settings.REDIS_PREFIX)
 runner = Runner(store, settings.NODE_NAME)
@@ -69,9 +67,27 @@ runner = Runner(store, settings.NODE_NAME)
 vms_router = APIRouter(prefix="/vms", dependencies=[Depends(verify_bearer_token)])
 
 
+# The node runs one ASGI worker. Keep the lock across the whole shutdown,
+# even when SSH closes early and a read already reports "stopped".
+_vm_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+async def _serialize_change(vm_id: str):
+    async with _vm_locks.setdefault(vm_id, asyncio.Lock()):
+        yield
+
+
+def _get_vm(vm_id: str) -> VMRecord:
+    try:
+        vm: "VMRecord" = store.get(vm_id)
+    except KeyError as e:
+        raise HTTPException(404, "VM not found") from e
+    return vm
+
+
 # ---- REST Endpoints ----
 @vms_router.post("/", response_model=VMOut, status_code=201)
-async def create_vm(req: VMCreate) -> VMOut:
+def create_vm(req: VMCreate) -> VMOut:
     vm_id = str(uuid.uuid4())
     wd = runner.workdir(vm_id)
     vm = VMRecord(
@@ -82,13 +98,17 @@ async def create_vm(req: VMCreate) -> VMOut:
         mem_mib=req.mem_mib,
         disk_gib=req.disk_gib,
     )
-    store.put(vm)
     runner.start(vm)
     return VMOut.from_record(vm, runner)
 
 
-@vms_router.post("/{vm_id}/duplicate", response_model=VMOut, status_code=201)
-async def duplicate_vm(vm_id: str, req: VMDuplicate) -> VMOut:
+@vms_router.post(
+    "/{vm_id}/duplicate",
+    response_model=VMOut,
+    status_code=201,
+    dependencies=[Depends(_serialize_change)],
+)
+def duplicate_vm(vm_id: str, req: VMDuplicate) -> VMOut:
     """Clone an existing VM into a brand-new one.
 
     Copies the source VM's qcow2 overlay (``disk.qcow2``) verbatim into a fresh
@@ -102,6 +122,7 @@ async def duplicate_vm(vm_id: str, req: VMDuplicate) -> VMOut:
     truly-stopped VM passes even if a stale pidfile is left on disk.
     """
     src_wd = runner.workdir(vm_id)
+    isolation.validate_files(src_wd)
     src_disk = os.path.join(src_wd, "disk.qcow2")
     if not os.path.exists(src_disk):
         raise HTTPException(404, "Source VM has no disk to duplicate")
@@ -111,24 +132,35 @@ async def duplicate_vm(vm_id: str, req: VMDuplicate) -> VMOut:
         src = store.get(vm_id)
     except KeyError:
         src = None
-    if src is not None and src.state == VMState.running:
+    if src is not None and src.state in (VMState.running, VMState.provisioning):
         raise HTTPException(409, "Source VM must be stopped before duplicating")
 
     # Ground-truth liveness: copying a qcow2 that a live QEMU is mid-write on yields
     # a torn/corrupt image. store.get()'s state is inferred from SSH-port reachability
     # (SSH down != QEMU stopped, and 'provisioning' also slips past the check above),
     # so additionally refuse if a QEMU process is actually holding this disk.
-    from qemu_manager.vm import _read_pid, _pid_alive
-
-    src_pid = _read_pid(os.path.join(src_wd, "qemu.pid"))
-    if src_pid and _pid_alive(src_pid):
+    src_pid = read_pid(os.path.join(src_wd, "qemu.pid"))
+    if src_pid and pid_alive(src_pid):
         raise HTTPException(
             409, "Source VM is still running; stop it before duplicating"
         )
 
+    try:
+        check_disk_idle(src_wd)
+    except DiskInUse as exc:
+        raise HTTPException(409, str(exc)) from exc
+
     new_id = str(uuid.uuid4())
     new_wd = runner.workdir(new_id)
-    shutil.copy2(src_disk, os.path.join(new_wd, "disk.qcow2"))
+    destination = os.path.join(new_wd, "disk.qcow2")
+    try:
+        shutil.copy2(src_disk, destination)
+    except OSError as exc:
+        # This directory belongs to this request and has never been published.
+        if os.path.exists(destination):
+            os.unlink(destination)
+        os.rmdir(new_wd)
+        raise HTTPException(500, "Failed to copy VM disk") from exc
 
     vm = VMRecord(
         id=new_id,
@@ -138,7 +170,6 @@ async def duplicate_vm(vm_id: str, req: VMDuplicate) -> VMOut:
         mem_mib=req.mem_mib,
         disk_gib=req.disk_gib,
     )
-    store.put(vm)
     if req.start:
         runner.start(vm)
     else:
@@ -146,8 +177,10 @@ async def duplicate_vm(vm_id: str, req: VMDuplicate) -> VMOut:
     return VMOut.from_record(vm, runner)
 
 
-@vms_router.post("/{vm_id}/ensure", response_model=VMOut)
-async def ensure_vm(vm_id: str, req: VMEnsure) -> VMOut:
+@vms_router.post(
+    "/{vm_id}/ensure", response_model=VMOut, dependencies=[Depends(_serialize_change)]
+)
+def ensure_vm(vm_id: str, req: VMEnsure) -> VMOut:
     """
     Idempotently guarantee a VMRecord exists for ``vm_id``.
 
@@ -178,20 +211,14 @@ async def ensure_vm(vm_id: str, req: VMEnsure) -> VMOut:
 
 
 @vms_router.get("/list/{vm_ids}", response_model=list[VMOut])
-async def get_vms(vm_ids: str) -> list[VMOut]:
-    vm_ids_keys = vm_ids.split(",")
-    vm_records: list["VMOut"] = []
-    for vm_id in vm_ids_keys:
-        try:
-            vm: "VMOut" = VMOut.from_record(store.get(vm_id), runner)
-            vm_records.append(vm)
-        except KeyError as e:
-            print("Error with id: ", vm_id, e)
-    return vm_records
+def get_vms(vm_ids: str) -> list[VMOut]:
+    ids = vm_ids.split(",")
+    records = store.get_many(ids, skip_invalid=True)
+    return [VMOut.from_record(records[key], runner) for key in ids if key in records]
 
 
 @vms_router.get("/{vm_id}", response_model=VMOut)
-async def get_vm(vm_id: str) -> VMOut:
+def get_vm(vm_id: str) -> VMOut:
     try:
         vm: "VMRecord" = store.get(vm_id)
         return VMOut.from_record(vm, runner)
@@ -200,42 +227,30 @@ async def get_vm(vm_id: str) -> VMOut:
 
 
 @vms_router.get("/", response_model=list[VMOut])
-async def list_vms() -> list[VMOut]:
+def list_vms() -> list[VMOut]:
     return [VMOut.from_record(v, runner) for v in store.all().values()]
 
 
-@vms_router.post("/{vm_id}/actions", response_model=VMOut)
-async def action_vm(vm_id: str, act: VMAction) -> VMOut:
-    try:
-        vm: "VMRecord" = store.get(vm_id)
-    except KeyError as e:
-        raise HTTPException(404, "VM not found") from e
+@vms_router.post(
+    "/{vm_id}/actions", response_model=VMOut, dependencies=[Depends(_serialize_change)]
+)
+def action_vm(vm_id: str, act: VMAction) -> VMOut:
+    vm = _get_vm(vm_id)
 
-    if act.action == "stop":
-        runner.stop(vm, cleanup_disks=bool(act.cleanup_disks))
-    elif act.action == "start":
-        if vm.state == VMState.running:
-            return VMOut.from_record(vm, runner)
+    if act.action in ("stop", "reboot"):
+        runner.stop(vm, cleanup_disks=act.action == "stop" and bool(act.cleanup_disks))
+        if vm.state == VMState.error:
+            raise HTTPException(500, "VM shutdown failed")
+
+    if act.action in ("start", "reboot") and vm.state != VMState.running:
         runner.start(vm)
-        store.set_status(vm, VMState.provisioning)
-    elif act.action == "reboot":
-        # clear_port=False: the restart below re-picks a fresh port on this same vm
-        # object; nulling ssh_port in the stop thread could clobber that new port.
-        runner.stop(vm, clear_port=False)
-        threading.Timer(1.0, lambda: runner.start(vm)).start()
-        store.set_status(vm, VMState.provisioning)
-    else:
-        raise HTTPException(400, "Unsupported action")
 
     return VMOut.from_record(vm, runner)
 
 
 @vms_router.post("/{vm_id}/upload-files", response_model=ElementResponse)
 def upload_files(vm_id: str, files: VMUploadFiles) -> ElementResponse:
-    try:
-        vm: "VMRecord" = store.get(vm_id)
-    except KeyError as e:
-        raise HTTPException(404, "VM not found") from e
+    vm = _get_vm(vm_id)
 
     return send_files(
         vm,
@@ -245,41 +260,33 @@ def upload_files(vm_id: str, files: VMUploadFiles) -> ElementResponse:
 
 @vms_router.post("/{vm_id}/list-dirs", response_model=list[ListDirItem])
 def list_dirs_endpoint(vm_id: str, root: VMPaths) -> list[ListDirItem]:
-    try:
-        vm: "VMRecord" = store.get(vm_id)
-    except KeyError as e:
-        raise HTTPException(404, "VM not found") from e
+    vm = _get_vm(vm_id)
 
     return list_dirs(vm, root.paths, root.depth)
 
 
 @vms_router.post("/{vm_id}/read-file", response_model=FileContent)
 def read_file_endpoint(vm_id: str, path: VMPath) -> FileContent:
-    try:
-        vm: "VMRecord" = store.get(vm_id)
-    except KeyError as e:
-        raise HTTPException(404, "VM not found") from e
+    vm = _get_vm(vm_id)
 
     return read_file(vm, path.path)
 
 
 @vms_router.post("/{vm_id}/create-dir", response_model=ElementResponse)
 def create_dir_endpoint(vm_id: str, path: VMPath) -> ElementResponse:
-    try:
-        vm: "VMRecord" = store.get(vm_id)
-    except KeyError as e:
-        raise HTTPException(404, "VM not found") from e
+    vm = _get_vm(vm_id)
 
     return create_dir(vm, path.path)
 
 
-@vms_router.delete("/{vm_id}", response_model=VMOut)
-async def delete_vm(vm_id: str) -> VMOut:
-    try:
-        vm: "VMRecord" = store.get(vm_id)
-    except KeyError as e:
-        raise HTTPException(404, "VM not found") from e
+@vms_router.delete(
+    "/{vm_id}", response_model=VMOut, dependencies=[Depends(_serialize_change)]
+)
+def delete_vm(vm_id: str) -> VMOut:
+    vm = _get_vm(vm_id)
     runner.stop(vm, cleanup_disks=True)
+    if vm.state == VMState.error:
+        raise HTTPException(500, "VM cleanup failed")
     return VMOut.from_record(vm, runner)
 
 
@@ -395,9 +402,7 @@ def listening_ports_ep(vm_id: str) -> list[ListeningPort]:
         raise HTTPException(status_code=500, detail=f"Remote exec error: {e}") from e
 
 
-@vms_router.post("/{vm_id}/proxy", response_model=VMProxyResponse)
-def proxy_ep(vm_id: str, req: VMProxyRequest) -> VMProxyResponse:
-    """Proxy one HTTP request to an app listening inside the VM (binary-safe)."""
+def _preview_vm(vm_id: str, req: VMProxyRequest) -> VMRecord:
     try:
         vm: "VMRecord" = store.get(vm_id)
     except KeyError as e:
@@ -409,6 +414,28 @@ def proxy_ep(vm_id: str, req: VMProxyRequest) -> VMProxyResponse:
     if req.target_port == 22 or not (1 <= req.target_port <= 65535):
         raise HTTPException(status_code=400, detail="Port not allowed")
 
+    return vm
+
+
+class _PreviewResponse(StreamingResponse):
+    """Also release unconsumed streams when the ASGI transport goes away."""
+
+    def __init__(self, result, **kwargs):
+        self._close = result.close
+        super().__init__(result.body, status_code=result.status, **kwargs)
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if self._close is not None:
+                await asyncio.to_thread(self._close)
+
+
+@vms_router.post("/{vm_id}/proxy", response_model=VMProxyResponse)
+def proxy_ep(vm_id: str, req: VMProxyRequest) -> VMProxyResponse:
+    """Proxy one HTTP request to an app listening inside the VM (binary-safe)."""
+    vm = _preview_vm(vm_id, req)
     return proxy_request(vm, req)
 
 
@@ -421,15 +448,7 @@ def proxy_stream_ep(vm_id: str, req: VMProxyRequest):
     reach the browser incrementally instead of being buffered until the stream
     closes.
     """
-    try:
-        vm: "VMRecord" = store.get(vm_id)
-    except KeyError as e:
-        raise HTTPException(status_code=404, detail="VM doesn't exist") from e
-    if vm.state != VMState.running or not vm.ssh_port or not vm.ssh_user:
-        raise HTTPException(status_code=400, detail="VM is not running")
-    if req.target_port == 22 or not (1 <= req.target_port <= 65535):
-        raise HTTPException(status_code=400, detail="Port not allowed")
-
+    vm = _preview_vm(vm_id, req)
     result = proxy_request_stream(vm, req)
     if not result.ok or result.body is None:
         raise HTTPException(
@@ -445,9 +464,8 @@ def proxy_stream_ep(vm_id: str, req: VMProxyRequest):
             media_type = value
         else:
             passthrough[key] = value
-    return StreamingResponse(
-        result.body,
-        status_code=result.status,
+    return _PreviewResponse(
+        result,
         headers=passthrough,
         media_type=media_type,
     )

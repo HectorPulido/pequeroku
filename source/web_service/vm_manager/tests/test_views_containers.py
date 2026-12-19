@@ -74,6 +74,9 @@ class FakeVMServiceClient:
     def delete_vm(self, vm_id):
         return {"status": "deleted"}
 
+    def ensure_vm(self, vm_id, payload):
+        return self.get_vm(vm_id)
+
     def action_vm(self, vm_id, action):
         self._last_action = action.action
         return {"status": "ok", "action": action.action}
@@ -136,14 +139,6 @@ def patch_services(monkeypatch):
         monkeypatch.setattr(t, FakeVMServiceClient, raising=False)
     # Patch audit to no-op
     monkeypatch.setattr("vm_manager.views.audit_log_http", lambda *a, **k: None)
-    # Ensure fresh quota is fetched from DB (avoid stale OneToOne cache on request.user)
-    monkeypatch.setattr(
-        "vm_manager.views.ContainersViewSet._check_quota",
-        lambda self, request: ResourceQuota.objects.filter(
-            user=request.user, active=True
-        ).first(),
-        raising=False,
-    )
     # Ensure fresh quota is fetched from DB (avoid stale OneToOne cache on request.user)
     monkeypatch.setattr(
         "vm_manager.views.ContainersViewSet._check_quota",
@@ -561,12 +556,12 @@ def test_download_folder_success(monkeypatch):
     assert res.content == b"ZIPDATA"
 
 
-def test_create_container_fallback_when_insufficient_capacity(monkeypatch):
+def test_create_container_refused_when_insufficient_capacity(monkeypatch):
     patch_services(monkeypatch)
 
     user = create_user("u12")
     # Candidate node exists but with insufficient capacity
-    node = create_node(capacity_vcpus=2, capacity_mem_mb=2048)
+    create_node(capacity_vcpus=2, capacity_mem_mb=2048)
     # Type larger than node capacity to force scheduler to return None
     t = create_container_type(
         container_type_name="XL", memory_mb=16384, vcpus=8, disk_gib=20, credits_cost=1
@@ -581,24 +576,16 @@ def test_create_container_fallback_when_insufficient_capacity(monkeypatch):
 
     url = reverse("container-list")
     res = client.post(url, data={"container_type": t.id}, format="json")
-    assert res.status_code == 201
-
-    data = res.json()
-    assert "warning" in data
-    assert "No available nodes with enough capacity" in data["warning"]
-    assert "X-Warning" in res
-    assert "No available nodes with enough capacity" in res["X-Warning"]
-
-    obj = Container.objects.get(pk=data["id"])
-    assert obj.node is not None
+    assert res.status_code == 503
+    assert not Container.objects.filter(user=user).exists()
 
 
-def test_create_container_fallback_when_no_candidates(monkeypatch):
+def test_create_container_refused_when_no_candidates(monkeypatch):
     patch_services(monkeypatch)
 
     user = create_user("u13")
-    # No candidates due to unhealthy node (still present for random fallback)
-    node = create_node(healthy=False)
+    # No candidates due to unhealthy node
+    create_node(healthy=False)
     # Type that would fit on a normal node
     t = create_container_type(
         container_type_name="S", memory_mb=256, vcpus=1, disk_gib=10, credits_cost=1
@@ -612,16 +599,8 @@ def test_create_container_fallback_when_no_candidates(monkeypatch):
 
     url = reverse("container-list")
     res = client.post(url, data={"container_type": t.id}, format="json")
-    assert res.status_code == 201
-
-    data = res.json()
-    assert "warning" in data
-    assert "No available nodes with enough capacity" in data["warning"]
-    assert "X-Warning" in res
-
-    obj = Container.objects.get(pk=data["id"])
-    # Should still assign the only node via random fallback
-    assert obj.node is not None
+    assert res.status_code == 503
+    assert not Container.objects.filter(user=user).exists()
 
 
 def test_power_off_sets_desired_state_stopped(monkeypatch):
@@ -958,3 +937,21 @@ def test_collaborator_can_duplicate_and_owns_the_copy(monkeypatch):
     copy = Container.objects.get(name="teamvm-copy")
     # The clone belongs to whoever cloned it, billed against their own credits.
     assert copy.user_id == collab.id
+
+
+@pytest.mark.parametrize("method", ["put", "patch"])
+def test_standard_updates_follow_rename_ownership(method):
+    c = create_container(name="before")
+    collab = create_user("collaborator")
+    c.allowed_users.add(collab)
+    client = APIClient()
+    url = reverse("container-detail", args=[c.pk])
+    update = getattr(client, method)
+    client.force_authenticate(user=collab)
+    assert update(url, {"name": "other"}, format="json").status_code == 403
+    c.refresh_from_db()
+    assert c.name == "before"
+    client.force_authenticate(user=c.user)
+    assert update(url, {"name": "after"}, format="json").status_code == 200
+    c.refresh_from_db()
+    assert c.name == "after"

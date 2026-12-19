@@ -39,7 +39,7 @@ const ChatThread: React.FC<ChatThreadProps> = ({
 						message={message}
 						streaming={isSending && index === messages.length - 1 && message.role === "assistant"}
 						onEdit={
-							message.role === "user"
+							!isSending && message.role === "user"
 								? () => onEditMessage(message.id, message.content, message.memoryIndex)
 								: undefined
 						}

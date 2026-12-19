@@ -31,8 +31,10 @@ class PoolManager(VMSyncMixin):
         for node in Node.objects.filter(active=True):
             try:
                 VMServiceClient(node).refresh_health()
-            except Exception:
-                pass
+            except Exception as exc:
+                self.stderr.write(
+                    f"[prewarm] health check failed for node {node.pk} ({type(exc).__name__})"
+                )
 
         nodes = self._candidate_nodes(heartbeat_ttl_s=3600)
         if not nodes:
@@ -43,19 +45,20 @@ class PoolManager(VMSyncMixin):
         # 1) Sync warm VM statuses (per node, bulk) so newly booted ones become claimable.
         synced = 0
         pool_objs = list(
-            Container.objects.filter(is_pool=True, node_id__in=node_ids).select_related(
-                "node"
-            )
+            Container.objects.filter(
+                is_pool=True, node_id__in=node_ids, delete_requested_at__isnull=True
+            ).select_related("node")
         )
         if pool_objs:
             changed = self._sync_statuses(pool_objs)
             if changed:
-                Container.objects.bulk_update(changed, ["status"], batch_size=200)
                 synced = len(changed)
 
         # 2) Trim, then 3) replenish.
         trimmed = pool.trim_pools(nodes)
         provisioned = pool.replenish_pools(nodes)
+        stats = pool.pool_summary(nodes)
+        self.stdout.write("[prewarm] " + " ".join(f"{k}={v}" for k, v in stats.items()))
         return synced, trimmed, provisioned
 
 

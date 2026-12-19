@@ -7,6 +7,7 @@ are imported lazily so they aren't loaded if the agent never uses them.
 
 from __future__ import annotations
 
+from contextlib import closing
 from ..public_http import public_http_session
 from .base import Tool, ToolContext, truncate
 
@@ -16,6 +17,7 @@ _DEFAULT_UA = (
     "Chrome/124.0.0.0 Safari/537.36"
 )
 _MAX_PAGE_CHARS = 8000
+_MAX_PAGE_BYTES = 2 * 1024 * 1024
 
 
 class WebSearchTool(Tool):
@@ -79,12 +81,25 @@ class WebReadTool(Tool):
             from bs4 import BeautifulSoup
 
             with public_http_session() as session:
-                resp = session.get(url, headers={"User-Agent": _DEFAULT_UA}, timeout=10)
-                resp.raise_for_status()
+                with closing(
+                    session.get(
+                        url,
+                        headers={"User-Agent": _DEFAULT_UA},
+                        timeout=10,
+                        stream=True,
+                    )
+                ) as resp:
+                    resp.raise_for_status()
+                    page = bytearray()
+                    for part in resp.iter_content(chunk_size=16384):
+                        page.extend(part)
+                        if len(page) > _MAX_PAGE_BYTES:
+                            return "Error: the page exceeds the 2 MiB reading limit."
+                    encoding = resp.encoding
         except Exception as e:
             return f"Error opening {url}: {e}"
 
-        soup = BeautifulSoup(resp.text, "html.parser")
+        soup = BeautifulSoup(bytes(page), "html.parser", from_encoding=encoding)
         for element in soup(["script", "style", "noscript"]):
             element.decompose()
         text = soup.get_text(separator="\n")

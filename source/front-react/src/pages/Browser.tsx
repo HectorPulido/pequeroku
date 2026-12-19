@@ -43,31 +43,24 @@ const BrowserPage: React.FC = () => {
 	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [expanded, setExpanded] = useState(false);
-	const autoLoadedRef = useRef(false);
+	const preview = useRef<AbortController | null>(null);
 	const embedded = isEmbeddedInDock();
 
-	// Load the run config port (the preferred default) and kick off port detection.
-	// initialPort is derived from the (stable) query string, so re-run on container only.
-	// biome-ignore lint/correctness/useExhaustiveDependencies: reset-on-container-change
 	useEffect(() => {
 		if (!containerId) return;
 		let cancelled = false;
-		autoLoadedRef.current = false;
-		setConfigPort(initialPort);
-		setTargetUrl(null);
-		setError(null);
-		void fetchRunConfig(containerId)
-			.then(({ port }) => {
+		queueMicrotask(() => {
+			if (cancelled) return;
+			void rescanPorts();
+			void fetchRunConfig(containerId).then(({ port }) => {
 				if (!cancelled) setConfigPort(port ?? initialPort);
-			})
-			.catch(() => {
-				if (!cancelled) setConfigPort(initialPort);
 			});
-		void rescanPorts();
+		});
 		return () => {
 			cancelled = true;
+			preview.current?.abort();
 		};
-	}, [containerId, rescanPorts]);
+	}, [containerId, initialPort, rescanPorts]);
 
 	const go = useCallback(
 		async (rawPath?: string) => {
@@ -75,7 +68,10 @@ const BrowserPage: React.FC = () => {
 				setError("No preview port selected. Pick a detected port or set one in /app/config.json.");
 				return;
 			}
-			const normalized = normalizePath(rawPath ?? path);
+			preview.current?.abort();
+			const current = new AbortController();
+			preview.current = current;
+			const normalized = normalizePath(rawPath ?? "/");
 			setPath(normalized);
 			setLoading(true);
 			setError(null);
@@ -84,9 +80,11 @@ const BrowserPage: React.FC = () => {
 					containerId,
 					port: selectedPort,
 					path: normalized,
+					signal: current.signal,
 					attempts: 6,
 					delayMs: 900,
 				});
+				if (current.signal.aborted) return;
 				if (!response) {
 					setTargetUrl(null);
 					setError("Preview not ready yet. Start the app and try again.");
@@ -94,21 +92,23 @@ const BrowserPage: React.FC = () => {
 				}
 				setTargetUrl(response.url);
 			} catch (err) {
+				if (current.signal.aborted) return;
 				setTargetUrl(null);
 				setError(err instanceof Error ? err.message : "Failed to load preview");
 			} finally {
-				setLoading(false);
+				if (!current.signal.aborted) setLoading(false);
 			}
 		},
-		[containerId, path, selectedPort],
+		[containerId, selectedPort],
 	);
 
-	// Auto-load once a port is known so the app shows up without a manual "Go".
 	useEffect(() => {
-		if (!selectedPort || autoLoadedRef.current) return;
-		autoLoadedRef.current = true;
-		void go("/");
-	}, [go, selectedPort]);
+		setTargetUrl(null);
+		setError(null);
+		setLoading(false);
+		if (selectedPort && containerId) void go(initialPath);
+		return () => preview.current?.abort();
+	}, [go, initialPath, selectedPort, containerId]);
 
 	const popOut = useCallback(() => {
 		if (!targetUrl) {
@@ -175,10 +175,6 @@ const BrowserPage: React.FC = () => {
 					onOpen={() => void rescanPorts()}
 					onChange={(port) => {
 						setSelectedPort(port);
-						// Switching target invalidates the current preview so it reloads.
-						setTargetUrl(null);
-						setError(null);
-						autoLoadedRef.current = false;
 					}}
 					className="rounded border border-gray-800 bg-[#111827] px-2 py-1.5 font-mono text-xs text-gray-200 focus:outline-none focus:ring-1 focus:ring-indigo-500"
 				/>
@@ -189,7 +185,7 @@ const BrowserPage: React.FC = () => {
 					onKeyDown={(event) => {
 						if (event.key === "Enter") {
 							event.preventDefault();
-							void go();
+							void go(path);
 						}
 					}}
 					placeholder="/"
@@ -253,4 +249,7 @@ const BrowserPage: React.FC = () => {
 	);
 };
 
-export default BrowserPage;
+export default function Browser() {
+	const [params] = useSearchParams();
+	return <BrowserPage key={params.toString()} />;
+}

@@ -1,9 +1,10 @@
 from __future__ import annotations
-import json
 import logging
+import asyncio
+from contextlib import suppress
 from typing import Any, cast
-from django.db import DatabaseError
-from asgiref.sync import sync_to_async
+from django.db import DatabaseError, transaction
+from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 from django.contrib.auth.models import User
 
@@ -15,9 +16,8 @@ from .minicode.frontends.pipeline import (
     run_pipeline,
     agent,
     TokenUsage,
-    _synth_command,
-    _cap,
 )
+from .minicode.frontends.timeline import history_events, wire_event
 from .minicode.prompts import INIT_PROMPT
 from . import conversations as convo
 
@@ -30,8 +30,10 @@ OpenAIChatMessage = dict[str, Any]
 
 def _as_int(value: object) -> int | None:
     try:
+        if isinstance(value, (bool, float)):
+            return None
         n = int(cast(Any, value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return n if n > 0 else None
 
@@ -39,8 +41,10 @@ def _as_int(value: object) -> int | None:
 def _as_int_nonneg(value: object) -> int | None:
     """Like ``_as_int`` but accepts 0 (memory indices / ordinals are 0-based)."""
     try:
+        if isinstance(value, (bool, float)):
+            return None
         n = int(cast(Any, value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return n if n >= 0 else None
 
@@ -52,92 +56,19 @@ def _is_renderable_turn(msg: "OpenAIChatMessage") -> bool:
     and tool-call-only assistant turns are internal trace. Kept in ONE place so the
     history replay and the fork-by-ordinal fallback enumerate identically.
     """
+    if not isinstance(msg, dict):
+        return False
     role = msg.get("role")
     if role not in ("user", "assistant"):
         return False
     if msg.get("tool_calls"):
         return False
     content = msg.get("content") or ""
-    return len(content.strip()) > 0
+    return isinstance(content, str) and bool(content.strip())
 
 
 def _history_events(memory: "list[OpenAIChatMessage]") -> list[dict[str, Any]]:
-    """Rebuild the live WebSocket event stream from a stored conversation.
-
-    The tool timeline the user watches stream live (``tool_call``/``tool_result``/
-    ``todos``) is fully persisted in the OpenAI memory — assistant ``tool_calls``
-    plus their answering ``role: "tool"`` messages — but the history replay used to
-    surface only text turns, so every step vanished on reload. This translates the
-    stored memory back into the SAME events the live pipeline emits (matching the
-    ``_synth_command`` rendering and ``_cap`` output cap), so the frontend reducer
-    rebuilds identical parts whether streaming or replaying.
-
-    Emits ``tool_call`` immediately followed by its paired ``tool_result`` so the
-    client's match-by-name pairing is unambiguous even for repeated tool names.
-    """
-    # tool_call_id -> output, so each assistant call can be paired with its result.
-    results: dict[str, str] = {}
-    for msg in memory:
-        if msg.get("role") == "tool":
-            tid = msg.get("tool_call_id")
-            if tid is not None:
-                results[str(tid)] = msg.get("content") or ""
-
-    events: list[dict[str, Any]] = []
-    for index, msg in enumerate(memory):
-        role = msg.get("role")
-
-        if role == "user":
-            if not _is_renderable_turn(msg):
-                continue
-            # The index lets the client fork at this exact message (see send_history).
-            events.append({"event": "start_text", "role": "user", "index": index})
-            events.append({"event": "text", "content": msg.get("content") or ""})
-            events.append({"event": "finish_text"})
-            continue
-
-        if role != "assistant":
-            # `tool` outputs are replayed below, paired with their originating call.
-            continue
-
-        # The model's visible prose for this step (a tool-call turn may have none).
-        content = msg.get("content") or ""
-        if content.strip():
-            events.append({"event": "start_text", "role": "assistant"})
-            events.append({"event": "text", "content": content})
-            events.append({"event": "finish_text"})
-
-        for tc in msg.get("tool_calls") or []:
-            fn = tc.get("function") or {}
-            name = fn.get("name") or "tool"
-            raw_args = fn.get("arguments")
-            try:
-                parsed = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-            except (ValueError, TypeError):
-                parsed = None
-            call_args = parsed if isinstance(parsed, dict) else {}
-            events.append(
-                {
-                    "event": "tool_call",
-                    "name": name,
-                    "args": call_args,
-                    "command": _synth_command(name, call_args),
-                }
-            )
-            # todowrite also drives the checklist UI (a `todos` event live).
-            todos = call_args.get("todos")
-            if name == "todowrite" and isinstance(todos, list):
-                events.append({"event": "todos", "todos": todos})
-            tid = tc.get("id")
-            if tid is not None and str(tid) in results:
-                events.append(
-                    {
-                        "event": "tool_result",
-                        "name": name,
-                        "output": _cap(results[str(tid)]),
-                    }
-                )
-    return events
+    return list(history_events(memory))
 
 
 def _memory_index_for_user_ordinal(
@@ -152,7 +83,7 @@ def _memory_index_for_user_ordinal(
         return None
     seen = -1
     for i, msg in enumerate(memory):
-        if msg.get("role") == "user" and _is_renderable_turn(msg):
+        if _is_renderable_turn(msg) and msg.get("role") == "user":
             seen += 1
             if seen == ordinal:
                 return i
@@ -162,87 +93,104 @@ def _memory_index_for_user_ordinal(
 class AIConsumer(AsyncJsonWebsocketConsumer, ContainerAccessMixin):
     """Thin WebSocket consumer: authorization, client/model init, streaming.
 
-    All agent logic (tool loops, schemas, system prompt) lives in app.agents.*
+    The model loop and tool execution live in minicode.
     """
 
     # Conversations live INSIDE the user's VM, one JSON file per conversation
     # under /app/.pequenin/ (see ai_services.conversations). All VM I/O goes
     # through ``convo`` (shared with the REST endpoint); here we just wrap the
-    # sync helpers with sync_to_async and bind them to self.container_obj.
+    # database-aware adapters and bind them to self.container_obj.
 
     @staticmethod
-    @sync_to_async
+    @database_sync_to_async
     def _get_quota(user_id: int):
-        try:
-            quota = cast(ResourceQuota, ResourceQuota.objects.get(user_id=user_id))
-            return quota, quota.ai_uses_left_today()
-        except ResourceQuota.DoesNotExist:
-            return None, None
+        quota = (
+            ResourceQuota.objects.select_related("user")
+            .filter(user_id=user_id, active=True)
+            .first()
+        )
+        return (quota, quota.ai_uses_left_today()) if quota else (None, None)
 
     @staticmethod
-    @sync_to_async
-    def _set_quota(
-        user: User,
-        query: str,
-        response: str,
-        container: Container,
-        token_usage: TokenUsage,
-    ):
-        AIUsageLog.objects.create(
-            user=user,
-            query=query,
+    @database_sync_to_async
+    @transaction.atomic
+    def _reserve_turn(user, query, container):
+        # Serialize admission per user, not per tab. Never hold the lock over I/O.
+        quota = (
+            ResourceQuota.objects.select_for_update()
+            .filter(user=user, active=True)
+            .first()
+        )
+        if not quota or quota.ai_uses_left_today() <= 0:
+            return None
+        return AIUsageLog.objects.create(user=user, container=container, query=query).pk
+
+    @staticmethod
+    @database_sync_to_async
+    def _finish_turn(log_id, response, usage: TokenUsage):
+        AIUsageLog.objects.filter(pk=log_id).update(
             response=response,
-            container=container,
-            model_used=agent.model,
-            prompt_tokens=token_usage.prompt_tokens,
-            completion_tokens=token_usage.completion_tokens,
-            total_tokens=token_usage.total_tokens,
+            model_used=usage.model or agent.model,
+            prompt_tokens=usage.prompt_tokens,
+            completion_tokens=usage.completion_tokens,
+            total_tokens=usage.total_tokens,
         )
 
-    # -- conversation helpers (delegate to convo; resolved at call time so tests
-    #    can monkeypatch ai_services.conversations) ---------------------------
-    async def _get_memory(self, conversation_id: int) -> list[OpenAIChatMessage]:
-        container = cast(Container, self.container_obj)
-        return await sync_to_async(convo.read_conversation)(container, conversation_id)
-
-    async def _set_memory(
-        self, conversation_id: int, messages: list[OpenAIChatMessage]
-    ) -> None:
-        container = cast(Container, self.container_obj)
-        await sync_to_async(convo.write_conversation)(
-            container, conversation_id, messages
+    async def _vm(self, fn, *args, **kwargs):
+        # Do not queue slow VM requests on Channels' single ORM thread.
+        return await database_sync_to_async(fn, thread_sensitive=False)(
+            self.container_obj, *args, **kwargs
         )
 
-    async def _list_conversation_ids(self) -> list[int]:
-        container = cast(Container, self.container_obj)
-        return await sync_to_async(convo.list_conversation_ids)(container)
+    async def _load(self, cid, *, listed=False):
+        snapshot = await self._vm(convo.load_snapshot, cid)
+        if listed and snapshot.revision is None:
+            raise convo.StorageError("Conversation unavailable. Please reload.")
+        self.conversation_id = cid
+        self.messages = snapshot.messages
+        self.revision = snapshot.revision
 
-    async def _get_current_id(self) -> int | None:
-        container = cast(Container, self.container_obj)
-        return await sync_to_async(convo.get_current_id)(self.user, container)
+    async def _save(self, cid, messages, *, new=False):
+        revision = await self._vm(
+            convo.write_conversation,
+            cid,
+            messages,
+            previous=None if new else self.revision,
+        )
+        self.conversation_id = cid
+        self.messages = messages
+        self.revision = revision
 
-    async def _set_current_id(self, conversation_id: int) -> None:
-        container = cast(Container, self.container_obj)
-        await sync_to_async(convo.set_current_id)(self.user, container, conversation_id)
+    async def _list_conversation_ids(self):
+        return await self._vm(convo.list_conversation_ids)
 
-    async def _delete_conversation_file(self, conversation_id: int) -> None:
-        container = cast(Container, self.container_obj)
-        await sync_to_async(convo.delete_conversation)(container, conversation_id)
+    async def _get_current_id(self):
+        return await database_sync_to_async(convo.get_current_id)(
+            self.user, self.container_obj
+        )
 
-    async def _send_conversations(self, current: int) -> None:
-        ids = await self._list_conversation_ids()
-        if current not in ids:
-            ids = sorted(set(ids + [current]))
+    async def _set_current_id(self, cid):
+        await database_sync_to_async(convo.set_current_id)(
+            self.user, self.container_obj, cid
+        )
+
+    async def _send_conversations(self, current, ids=None):
+        if ids is None:
+            ids = await self._list_conversation_ids()
         await self.send_json(
-            {"event": "conversations", "conversations": ids, "current": current}
+            {
+                "event": "conversations",
+                "conversations": sorted(set(ids) | {current}),
+                "current": current,
+            }
         )
 
     async def send_history(self, memory: list[OpenAIChatMessage]):
         # Replay the full timeline — text turns AND the tool_call/tool_result/todos
         # steps — so a reloaded conversation looks exactly like it did live. User
         # turns carry their stored-memory index so the client can fork at this exact
-        # message later without recounting. See ``_history_events``.
-        for event in _history_events(memory):
+        # message later without recounting. See ``history_events``.
+        for event in history_events(memory):
             await self.send_json(event)
 
     def __init__(self, *args, **kwargs):
@@ -253,6 +201,14 @@ class AIConsumer(AsyncJsonWebsocketConsumer, ContainerAccessMixin):
         self.container_pk: int = -1
         self.container_obj: Container | None = None
         self.conversation_id: int = 1
+        self.revision = None
+        self.turn: asyncio.Task | None = None
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._cancel()
 
     async def connect(self):
         self.user = cast(User | None, cast(object | None, self.scope.get("user", None)))
@@ -265,7 +221,8 @@ class AIConsumer(AsyncJsonWebsocketConsumer, ContainerAccessMixin):
 
         self.user_pk = cast(int, self.user.pk)
         quota, ai_uses_left_today = await self._get_quota(self.user_pk)
-        if quota is None or ai_uses_left_today is None or ai_uses_left_today <= 0:
+        # History and conversation management remain available at zero daily uses.
+        if quota is None or ai_uses_left_today is None:
             await self.send_json({"event": "start_text"})
             await self.send_json(
                 {
@@ -303,11 +260,15 @@ class AIConsumer(AsyncJsonWebsocketConsumer, ContainerAccessMixin):
         current = await self._get_current_id()
         if current is None or current not in ids:
             current = ids[0] if ids else 1
-        self.conversation_id = current
-        self.messages = await self._get_memory(current)
+        try:
+            await self._load(current, listed=current in ids)
+        except convo.StorageError as exc:
+            await self.send_json({"event": "error", "message": str(exc)})
+            await self.close(code=1011)
+            return
 
         await self.send_history(self.messages)
-        await self._send_conversations(current)
+        await self._send_conversations(current, ids)
 
         await self.send_json(
             {"event": "connected", "ai_uses_left_today": ai_uses_left_today}
@@ -322,93 +283,118 @@ class AIConsumer(AsyncJsonWebsocketConsumer, ContainerAccessMixin):
             await self._send_conversations(self.conversation_id)
             return
 
-        if action == "new_conversation":
-            ids = await self._list_conversation_ids()
-            new_id = (max(ids) + 1) if ids else 1
-            self.conversation_id = new_id
-            self.messages = []
-            await self._set_memory(new_id, [])  # create the file so it lists
-            await self._set_current_id(new_id)
-            await self.send_json({"event": "clear"})
-            await self._send_conversations(new_id)
-            return
-
-        if action == "switch_conversation":
-            target = _as_int(content.get("id"))
-            if target is None:
+        ids = await self._list_conversation_ids()
+        if action in ("new_conversation", "fork_conversation"):
+            cid = await self._new_conversation(action, content, ids)
+            if cid is None:
                 return
-            self.conversation_id = target
-            self.messages = await self._get_memory(target)
-            await self._set_current_id(target)
-            await self.send_json({"event": "clear"})
-            await self.send_history(self.messages)
-            await self._send_conversations(target)
-            return
-
-        if action == "delete_conversation":
-            target = _as_int(content.get("id"))
-            if target is None:
+        elif action in ("switch_conversation", "delete_conversation"):
+            cid = _as_int(content.get("id"))
+            if cid not in ids:
                 return
-            await self._delete_conversation_file(target)
-            ids = await self._list_conversation_ids()
-            if self.conversation_id == target:
-                self.conversation_id = ids[0] if ids else 1
-                self.messages = await self._get_memory(self.conversation_id)
-                await self._set_current_id(self.conversation_id)
-                await self.send_json({"event": "clear"})
-                await self.send_history(self.messages)
-            await self._send_conversations(self.conversation_id)
+            if action == "delete_conversation":
+                if not await self._vm(convo.delete_conversation, cid):
+                    raise convo.StorageError("The VM did not confirm deletion.")
+                ids.remove(cid)
+                if cid != self.conversation_id:
+                    await self._send_conversations(self.conversation_id, ids)
+                    return
+                cid = ids[0] if ids else 1
+            await self._load(cid, listed=cid in ids)
+        else:
             return
+        await self._set_current_id(cid)
+        await self.send_json({"event": "clear"})
+        await self.send_history(self.messages)
+        await self._send_conversations(cid, ids)
 
+    async def _new_conversation(self, action, content, ids):
+        messages = []
         if action == "fork_conversation":
-            # Branch the CURRENT conversation at one of its user messages. The new
-            # conversation keeps every message *before* it (prior context, assistant
-            # replies included) while the edited message itself is re-sent fresh by
-            # the client. The source conversation is left untouched.
-            #
-            # Fork point resolution: prefer the explicit memory ``index`` the client
-            # got from ``send_history`` / the ``user_index`` event (no recounting);
-            # fall back to the user-bubble ``user_ordinal`` — resolved with the SAME
-            # enumeration as ``send_history`` — so editing still works for messages
-            # rendered before an index was available.
-            source = await self._get_memory(self.conversation_id)
-            index = _as_int_nonneg(content.get("index"))
+            # Fork the exact history shown in this tab, not another tab's later edits.
+            index = _fork_index(content, self.messages)
             if index is None:
-                ordinal = _as_int_nonneg(content.get("user_ordinal"))
-                if ordinal is not None:
-                    index = _memory_index_for_user_ordinal(source, ordinal)
-            if (
-                index is None
-                or index >= len(source)
-                or source[index].get("role") != "user"
-            ):
                 return
+            messages = self.messages[:index]
+        cid = max(ids, default=0) + 1
+        if cid > 2147483647:
+            raise convo.StorageError("Conversation ID limit reached.")
+        await self._save(cid, messages, new=True)
+        return cid
 
-            ids = await self._list_conversation_ids()
-            new_id = (max(ids) + 1) if ids else 1
-            self.conversation_id = new_id
-            self.messages = source[:index]  # slice → source file stays intact
-            await self._set_memory(new_id, self.messages)
-            await self._set_current_id(new_id)
-            await self.send_json({"event": "clear"})
-            await self.send_history(self.messages)
-            await self._send_conversations(new_id)
+    async def _ready(self):
+        _, remaining = await self._get_quota(self.user_pk)
+        await self.send_json({"event": "connected", "ai_uses_left_today": remaining})
+
+    async def _cancel(self):
+        if self.turn and not self.turn.done():
+            self.turn.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.turn
+
+    async def receive_json(self, content, **kwargs):
+        if not isinstance(content, dict) or not self.container_obj or not self.user:
             return
-
-    async def receive_json(self, content: dict[str, str], **kwargs: dict[str, Any]):
-        async def send_text(text: str):
-            await self.send_json({"event": "start_text"})
+        action = content.get("action")
+        if action == "cancel":
+            await self._cancel()
+            await self._ready()
+            return
+        if self.turn and not self.turn.done():
             await self.send_json(
-                {
-                    "event": "text",
-                    "content": text,
-                }
+                {"event": "info", "message": "A turn is already running."}
             )
-            await self.send_json({"event": "finish_text"})
+            return
+        try:
+            if action:
+                await self._handle_action(action, content)
+                return
+            text = content.get("text")
+            if not isinstance(text, str) or not text[:3000].strip():
+                return
+            if text == "/clear":
+                await self._save(self.conversation_id, [])
+                await self.send_json({"event": "clear"})
+                await self._send_text("Memory clear...")
+                return
+            self.turn = asyncio.create_task(
+                self._run_turn(INIT_PROMPT if text == "/init" else text[:3000])
+            )
+        except convo.StorageError as exc:
+            await self.send_json({"event": "error", "message": str(exc)})
+            if not action:
+                # The client waits for clear or connected to re-enable input.
+                await self._ready()
+
+    async def _run_turn(self, query):
+        try:
+            await self._respond(query)
+        except convo.StorageError as exc:
+            await self.send_json({"event": "error", "message": str(exc)})
+            await self._ready()
+        except Exception as exc:
+            logger.warning("Agent request failed (%s)", type(exc).__name__)
+            await self.send_json(
+                {"event": "error", "message": "Unable to finish this turn."}
+            )
+            await self.close(code=1011)
+
+    async def _send_text(self, text):
+        await self.send_json({"event": "start_text"})
+        await self.send_json({"event": "text", "content": text})
+        await self.send_json({"event": "finish_text"})
+
+    async def _respond(self, user_text):
+        log_id = await self._reserve_turn(self.user, user_text, self.container_obj)
+        if log_id is None:
+            await self._send_text(
+                "You have no available quota for today, try it tomorrow..."
+            )
+            await self._ready()
+            return
 
         async def on_tool_call(tool: str, **kwargs: dict[str, Any]):
-            logger.debug("on_tool_call using %s with %s", tool, kwargs)
-            await send_text(f"Using {tool}...")
+            await self._send_text(f"Using {tool}...")
 
         async def on_start_chunk():
             await self.send_json({"event": "start_text"})
@@ -417,66 +403,17 @@ class AIConsumer(AsyncJsonWebsocketConsumer, ContainerAccessMixin):
             await self.send_json({"event": "text", "content": chunk})
 
         async def on_finish(response: str):
-            # Set Quota
-            if not self.container_obj or not self.user:
-                return
-            logger.debug("on_finish: %s", response)
             await self.send_json({"event": "finish_text"})
 
         async def on_event(payload: dict[str, Any]):
-            # Structured view of what the agent is doing internally: tool calls
-            # (with args + the synthesized command), tool results/output, todo
-            # updates, subagent start/finish, info/error notices and per-step token
-            # usage. Emitted as one WS message per event; the event name is the
-            # payload "type" so the client can switch on it (it may ignore them).
-            try:
-                event_type = str(payload.get("type") or "agent_event")
-                fields = {k: v for k, v in payload.items() if k != "type"}
-                await self.send_json({"event": event_type, **fields})
-            except Exception:
-                pass
-
-        # Conversation management (list / new / switch / delete) — no quota cost.
-        action = content.get("action")
-        if action:
-            if not self.container_obj or not self.user:
-                return
-            await self._handle_action(str(action), cast(dict[str, Any], content))
-            return
-
-        user_text = content.get("text", "")[:3000]
-        if not user_text.strip():
-            return
-
-        if not agent or not self.container_obj or not self.user:
-            logger.warning("No agent found for the request")
-            return
-
-        quota, ai_uses_left_today = await self._get_quota(self.user_pk)
-        if quota is None or ai_uses_left_today is None or ai_uses_left_today <= 0:
-            await send_text("You have no available quota for today, try it tomorrow...")
-            await self.close(code=4401)
-            return
-
-        if user_text == "/clear":
-            await self.send_json({"event": "clear"})
-            await send_text("Memory clear...")
-            self.messages = []
-            await self._set_memory(self.conversation_id, self.messages)
-            return
-
-        # /init: run a normal AI turn (consumes quota) whose instruction is the
-        # canned prompt that creates or improves /app/AGENTS.md.
-        if user_text == "/init":
-            user_text = INIT_PROMPT
+            await self.send_json(wire_event(payload))
 
         # The user turn will be appended to memory at this index (run_pipeline adds
         # it to the end of the current history); hand it to the client so it can
         # later fork at this exact message without recounting.
         await self.send_json({"event": "user_index", "index": len(self.messages)})
 
-        await self.send_json({"event": "start_text"})
-        await self.send_json({"event": "text", "content": "..."})
+        await self._send_text("...")
 
         check_vm_access = self.scope.get("check_vm_access")
 
@@ -484,7 +421,7 @@ class AIConsumer(AsyncJsonWebsocketConsumer, ContainerAccessMixin):
             return check_vm_access is None or await check_vm_access(fresh=True)
 
         # Process LLM
-        self.messages, token_usage = await run_pipeline(
+        messages, token_usage = await run_pipeline(
             query=user_text,
             messages=self.messages,
             container_obj=self.container_obj,
@@ -496,15 +433,10 @@ class AIConsumer(AsyncJsonWebsocketConsumer, ContainerAccessMixin):
             **({"check_access": check_access} if check_vm_access is not None else {}),
         )
 
+        await self._finish_turn(log_id, messages[-1]["content"], token_usage)
         if not await check_access():
             return
-        await self._set_quota(
-            self.user,
-            user_text,
-            self.messages[-1]["content"],
-            self.container_obj,
-            token_usage,
-        )
+        await self._save(self.conversation_id, messages)
         await self.send_json(
             {
                 "event": "memory_data",
@@ -512,13 +444,18 @@ class AIConsumer(AsyncJsonWebsocketConsumer, ContainerAccessMixin):
                 "conversation": self.conversation_id,
             }
         )
-        if await check_access():
-            await self._set_memory(self.conversation_id, self.messages)
+        await self._ready()
 
-        quota, ai_uses_left_today = await self._get_quota(self.user_pk)
-        await self.send_json(
-            {"event": "connected", "ai_uses_left_today": ai_uses_left_today}
-        )
+    async def disconnect(self, code):
+        await self._cancel()
 
-    async def disconnect(self, code: int):
-        pass
+
+def _fork_index(content, messages):
+    index = _as_int_nonneg(content.get("index"))
+    if index is None:
+        ordinal = _as_int_nonneg(content.get("user_ordinal"))
+        if ordinal is not None:
+            index = _memory_index_for_user_ordinal(messages, ordinal)
+    if index is None or index >= len(messages) or messages[index].get("role") != "user":
+        return None
+    return index

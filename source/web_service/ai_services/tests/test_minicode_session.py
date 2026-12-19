@@ -82,3 +82,19 @@ def test_load_sanitizes_dangling_tool_calls(tmp_path):
     s = Session.load(str(path))
     tool_msgs = [m for m in s.messages if m.get("role") == "tool"]
     assert len(tool_msgs) == 1 and tool_msgs[0]["tool_call_id"] == "c1"
+
+
+def test_repair_is_idempotent_with_malformed_and_duplicated_calls():
+    s = Session()
+    call = {"id": "a", "function": {"name": "read", "arguments": {}}}
+    s.messages = [
+        None,
+        {"role": "assistant", "tool_calls": [None, {}, call, call]},
+        {"role": "tool", "tool_call_id": "a", "content": "first"},
+        {"role": "tool", "tool_call_id": "a", "content": "duplicate"},
+    ]
+    s.sanitize()
+    first = list(s.messages)
+    s.sanitize()
+    assert s.messages == first and len(first) == 2
+    assert len(first[0]["tool_calls"]) == 1 and first[1]["content"] == "first"

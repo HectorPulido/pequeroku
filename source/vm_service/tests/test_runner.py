@@ -1,36 +1,12 @@
 import os
 import time
+from unittest.mock import Mock
 
 import pytest
 
-import settings
 import models
+import settings
 from implementations.runner import Runner
-from implementations import RedisStore as _RedisStore
-
-
-class InMemoryStore(_RedisStore):
-    def __init__(self):
-        self._data: dict[str, models.VMRecord] = {}
-
-    def put(self, vm: models.VMRecord) -> None:
-        vm.updated_at = time.time()
-        self._data[vm.id] = vm
-
-    def get(self, vm_id: str) -> models.VMRecord:
-        if vm_id not in self._data:
-            raise KeyError(vm_id)
-        return self._data[vm_id]
-
-    def set_status(
-        self,
-        vm: models.VMRecord,
-        status: models.VMState,
-        error_reason: str | None = None,
-    ):
-        vm.state = status
-        vm.error_reason = error_reason
-        self.put(vm)
 
 
 def wait_until(predicate, timeout=2.0, interval=0.01):
@@ -52,8 +28,8 @@ def base_env(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def store_and_runner(base_env):
-    store = InMemoryStore()
+def store_and_runner(base_env, memory_store):
+    store = memory_store
     runner = Runner(store, node_name="test-node")
     return store, runner
 
@@ -81,7 +57,7 @@ def test_workdir_creates_directory(store_and_runner, base_env):
 def test_start_success_sets_running_and_ports(monkeypatch, store_and_runner):
     store, runner = store_and_runner
 
-    def fake_start_vm(workdir, vcpus, mem_mib, disk_gib):
+    def fake_start_vm(workdir, vcpus, mem_mib, disk_gib, *, attempt):
         return models.VMProc(
             workdir=workdir,
             overlay=os.path.join(workdir, "disk.qcow2"),
@@ -104,22 +80,26 @@ def test_start_success_sets_running_and_ports(monkeypatch, store_and_runner):
     assert vm.ssh_user == "testuser"
     assert vm.proc is not None and vm.proc.port_ssh == 2222
     assert vm.booted_at >= t0
+    assert vm.ssh_ready_at is not None and vm.ssh_ready_at >= vm.booted_at
+    assert store.get(vm.id).ssh_ready_at == vm.ssh_ready_at
 
 
 def test_start_failure_sets_error(monkeypatch, store_and_runner):
     store, runner = store_and_runner
 
-    def fake_start_vm_fail(workdir, vcpus, mem_mib, disk_gib):
+    def fake_start_vm_fail(workdir, vcpus, mem_mib, disk_gib, *, attempt):
         raise RuntimeError("boom-start")
 
     monkeypatch.setattr("implementations.runner.start_vm", fake_start_vm_fail)
 
     vm = _make_vm(runner, "vm-start-fail")
+    vm.ssh_ready_at = time.time() - 10
     store.put(vm)
     runner.start(vm)
 
     assert wait_until(lambda: vm.state == models.VMState.error, timeout=2.0)
     assert "boom-start" in (vm.error_reason or "")
+    assert store.get(vm.id).ssh_ready_at is None
 
 
 def test_stop_with_pidfile_kills_and_removes_pidfile(
@@ -150,6 +130,11 @@ def test_stop_with_pidfile_kills_and_removes_pidfile(
     def fake_killpg(pid, sig):
         calls.append((pid, sig))
 
+    monkeypatch.setattr("isolation.matches_vm", lambda pid, path: True)
+    from unittest.mock import Mock
+
+    process = Mock()
+    monkeypatch.setattr("qemu_manager.process.psutil.Process", lambda pid: process)
     monkeypatch.setattr(os, "killpg", fake_killpg)
 
     runner.stop(vm, cleanup_disks=False)
@@ -166,23 +151,8 @@ def test_stop_without_pidfile_uses_popen(monkeypatch, store_and_runner, base_env
     vm = _make_vm(runner, "vm-stop-popen")
     store.put(vm)
 
-    class FakePopen:
-        def __init__(self):
-            self.terminated = False
-            self.killed = False
-            self.wait_called = 0
-
-        def terminate(self):
-            self.terminated = True
-
-        def wait(self, timeout=None):
-            self.wait_called += 1
-            return 0
-
-        def kill(self):
-            self.killed = True
-
-    fp = FakePopen()
+    fp = Mock()
+    fp.poll.return_value = None
     vm.proc = models.VMProc(
         workdir=vm.workdir,
         overlay=os.path.join(vm.workdir, "disk.qcow2"),
@@ -202,9 +172,9 @@ def test_stop_without_pidfile_uses_popen(monkeypatch, store_and_runner, base_env
     runner.stop(vm, cleanup_disks=False)
 
     assert wait_until(lambda: vm.state == models.VMState.stopped, timeout=2.0)
-    assert fp.terminated is True
+    fp.terminate.assert_called_once()
     # kill shouldn't be necessary if wait returns promptly
-    assert fp.killed is False
+    fp.kill.assert_not_called()
 
 
 def test_stop_with_cleanup_removes_vm_files(monkeypatch, store_and_runner, base_env):
@@ -237,23 +207,9 @@ def test_stop_with_cleanup_removes_vm_files(monkeypatch, store_and_runner, base_
     )
     vm.state = models.VMState.running
 
-    # No pid available; ensure _kill_by_popen branch won't raise
-    class FakePopen:
-        def __init__(self):
-            self.terminated = False
-
-        def terminate(self):
-            self.terminated = True
-
-        def wait(self, timeout=None):
-            return 0
-
-    vm.proc.proc = FakePopen()
-
-    # Ensure the pidfile path used by _try_to_get_pid does not exist (force popen path)
-    pidfile_check = os.path.join(base_env, "vms", vm.id, "qemu.pid")
-    if os.path.exists(pidfile_check):
-        os.remove(pidfile_check)
+    vm.proc.proc = Mock()
+    vm.proc.proc.poll.return_value = None
+    os.remove(target_files[3])
 
     runner.stop(vm, cleanup_disks=True)
 
@@ -261,3 +217,143 @@ def test_stop_with_cleanup_removes_vm_files(monkeypatch, store_and_runner, base_
     # All target files should be gone
     for p in target_files:
         assert not os.path.exists(p)
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+def test_late_boot_cannot_overwrite_replacement(store_and_runner, monkeypatch, outcome):
+    from threading import Event
+    from types import SimpleNamespace
+
+    store, runner = store_and_runner
+    first = _make_vm(runner)
+    entered, resume = Event(), Event()
+
+    def launch(*args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            assert resume.wait(3)
+            if outcome == "failure":
+                raise RuntimeError("obsolete boot")
+            return SimpleNamespace(port_ssh=2200)
+        return SimpleNamespace(port_ssh=2201)
+
+    monkeypatch.setattr("implementations.runner.start_vm", launch)
+    old = runner.start(first)
+    try:
+        assert entered.wait(2)
+        assert runner.start(_make_vm(runner)) is None
+        runner.stop(_make_vm(runner))
+        replacement = runner.start(_make_vm(runner))
+        replacement.join(2)
+    finally:
+        resume.set()
+    old.join(2)
+    assert not old.is_alive()
+    current = store.get(first.id)
+    assert current.state == models.VMState.running
+    assert current.ssh_port == 2201
+
+
+def test_disk_failure_can_be_retried(store_and_runner, monkeypatch):
+    store, runner = store_and_runner
+    vm = _make_vm(runner)
+    disk = os.path.join(vm.workdir, "disk.qcow2")
+    with open(disk, "wb") as f:
+        f.write(b"data")
+    with monkeypatch.context() as m:
+
+        def fail(_):
+            raise PermissionError("simulated")
+
+        m.setattr(os, "remove", fail)
+        runner.stop(vm, cleanup_disks=True)
+    assert store.get(vm.id).state == models.VMState.error
+    assert os.path.exists(disk)
+    runner.stop(vm, cleanup_disks=True)
+    assert not os.path.exists(vm.workdir)
+    assert store.get(vm.id).state == models.VMState.stopped
+
+
+@pytest.mark.parametrize("owned", [True, False])
+def test_uncertain_shutdown_preserves_disk(store_and_runner, monkeypatch, owned):
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    store, runner = store_and_runner
+    vm = _make_vm(runner)
+    wd = Path(vm.workdir)
+    (wd / "qemu.pid").write_text("134")
+    (wd / "disk.qcow2").write_bytes(b"data")
+    proc = Mock()
+    monkeypatch.setattr("qemu_manager.process.psutil.Process", lambda pid: proc)
+    monkeypatch.setattr("isolation.matches_vm", lambda *a: owned)
+    kill = Mock(side_effect=PermissionError("refused"))
+    monkeypatch.setattr(os, "killpg", kill)
+    runner.stop(vm, cleanup_disks=True)
+    assert store.get(vm.id).state == models.VMState.error
+    assert (wd / "disk.qcow2").read_bytes() == b"data"
+    assert (wd / "qemu.pid").exists()
+    assert kill.call_count == int(owned)
+
+
+def test_locked_disk_without_pidfile_is_preserved(store_and_runner):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    store, runner = store_and_runner
+    vm = _make_vm(runner)
+    disk = Path(vm.workdir) / "disk.qcow2"
+    disk.write_bytes(b"data")
+    # POSIX record locks are process-wide. Hold one in a separate process.
+    holder = """
+import fcntl, sys
+with open(sys.argv[1], 'r+b') as disk:
+    fcntl.lockf(disk, fcntl.LOCK_EX)
+    print("ready", flush=True)
+    sys.stdin.read()
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", holder, str(disk)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as child:
+        assert child.stdout is not None
+        assert child.stdout.readline() == b"ready\n"
+        runner.stop(vm, cleanup_disks=True)
+        assert store.get(vm.id).state == models.VMState.error
+        assert disk.read_bytes() == b"data"
+    runner.stop(vm, cleanup_disks=True)
+    assert not disk.exists()
+
+
+def test_parent_reaps_guest_after_external_shutdown(monkeypatch, store_and_runner):
+    import signal
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    store, runner = store_and_runner
+    vm = _make_vm(runner, "vm-self-exit")
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.PIPE,
+    )
+
+    def launch(*args, attempt):
+        attempt.child = child
+        return SimpleNamespace(port_ssh=2233)
+
+    monkeypatch.setattr("implementations.runner.start_vm", launch)
+    try:
+        worker = runner.start(vm)
+        assert wait_until(lambda: vm.state == models.VMState.running)
+        os.kill(child.pid, signal.SIGTERM)
+        worker.join(3)
+        assert not worker.is_alive()
+        # poll() or wait() here would mask the zombie regression.
+        assert child.returncode == -signal.SIGTERM
+        assert child.stdout is not None and child.stdout.closed
+    finally:
+        child.kill()
+        child.wait()

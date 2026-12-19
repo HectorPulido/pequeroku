@@ -13,7 +13,7 @@ interface GithubModalProps {
 const GithubModal: React.FC<GithubModalProps> = ({ isOpen, onClose, onClone }) => {
 	const [url, setUrl] = useState("https://github.com/HectorPulido/generic-portfolio");
 	const [basePath, setBasePath] = useState("/");
-	const [clean, setClean] = useState(true);
+	const [clean, setClean] = useState(false);
 	const [isSubmitting, setIsSubmitting] = useState(false);
 
 	const handleClone = async () => {
@@ -26,7 +26,7 @@ const GithubModal: React.FC<GithubModalProps> = ({ isOpen, onClose, onClone }) =
 		try {
 			await onClone({ url: trimmed, basePath: basePath.trim() || "/", clean });
 			alertStore.push({
-				message: `Clone request queued for ${trimmed}`,
+				message: "Clone command sent. Check the terminal for the result.",
 				variant: "info",
 			});
 			onClose();
@@ -87,9 +87,9 @@ const GithubModal: React.FC<GithubModalProps> = ({ isOpen, onClose, onClone }) =
 				</label>
 
 				<p className="text-xs text-gray-500">
-					The repository is copied into <code>/app</code>; use the base path to target a subfolder
-					inside the repo (for example <code>/examples/basic</code>). Enable <strong>clean</strong>{" "}
-					to wipe <code>/app</code> before copying files.
+					Use the base path to copy a subfolder such as <code>/examples/basic</code>. Files with
+					matching names in <code>/app</code> may be overwritten even with cleaning off. Cleaning
+					first removes everything except <code>readme.txt</code> and <code>config.json</code>.
 				</p>
 
 				<div className="flex justify-end gap-3 border-t border-gray-800 pt-4">

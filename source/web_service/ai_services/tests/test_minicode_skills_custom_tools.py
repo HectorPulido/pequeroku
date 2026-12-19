@@ -53,10 +53,9 @@ class FakeVMClient:
     def list_dirs(self, cid, paths):
         if self.fail_list:
             raise RuntimeError("boom list")
-        root = paths.paths[0]
         out = []
         for p in self.fs:
-            if self._under(p, root) and p != root:
+            if any(self._under(p, root) and p != root for root in paths.paths):
                 out.append(
                     {"path": p, "name": p.rsplit("/", 1)[-1], "path_type": "file"}
                 )
@@ -557,3 +556,28 @@ def test_task_tool_normalizes_unknown_subagent_type():
         )
     )
     assert 'subagent="general"' in ret  # invalid type falls back to general
+
+
+def test_pipeline_fetches_manifests_once_per_turn(monkeypatch):
+    from unittest.mock import Mock
+    from ai_services.minicode.frontends import pipeline
+
+    service = FakeVMClient()
+    path = "/app/.pequenin/skills/deploy/SKILL.md"
+    service.fs[path] = "---\nname: deploy\ndescription: deploy test\n---\nfirst"
+    service.fs["/app/.pequenin/tools/lint/tool.json"] = _manifest("lint")
+    service.list_dirs = Mock(wraps=service.list_dirs)
+    service.read_file = Mock(wraps=service.read_file)
+    monkeypatch.setattr(
+        "ai_services.minicode.tools.vm.client_for_config", lambda cfg: (service, "vm")
+    )
+    monkeypatch.setattr(pipeline, "_read_ai_config", lambda: {})
+    config = pipeline._build_config(None)
+    assert [t.name for t in config.custom_tools] == ["lint"]
+    service.list_dirs.assert_called_once()
+    service.fs[path] = service.fs[path].replace("first", "second")
+    assert "first" in skills_mod.load_skill_body(config, "deploy")
+    assert sum(call.args[1] == path for call in service.read_file.call_args_list) == 1
+    assert "second" in skills_mod.load_skill_body(
+        pipeline._build_config(None), "deploy"
+    )

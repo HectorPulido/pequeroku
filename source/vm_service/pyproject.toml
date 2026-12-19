@@ -15,6 +15,7 @@ dotenv = "^0.9.9"
 psutil = "^7.0.0"
 
 [tool.pyrefly]
+search-path = ["."]
 project-includes = ["**/*"]
 project-excludes = [
     "**/node_modules",
@@ -32,12 +33,17 @@ pytest-mock = "^3.15.1"
 httpx = "^0.28.1"
 
 [tool.pytest.ini_options]
+minversion = "7.0"
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["ignore::DeprecationWarning"]
 python_files = ["tests.py", "test_*.py", "*_tests.py"]
-addopts = "--maxfail=10 -q --disable-warnings --cov=."
+addopts = "-ra --cov=. --cov-report=term-missing"
 asyncio_mode = "auto"
 
 [tool.coverage.run]
 branch = true
+omit = ["tests/*"]
 
 [tool.coverage.report]
 fail_under = 75
@@ -49,9 +55,6 @@ exclude_lines = [
     "def __repr__",
     "raise NotImplementedError",
     "if __name__ == '__main__':",
-]
-omit = [
-    ""
 ]
 
 [build-system]

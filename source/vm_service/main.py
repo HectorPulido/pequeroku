@@ -1,10 +1,14 @@
 from __future__ import annotations
 
-import os
 import asyncio
 import base64
+import binascii
+import logging
+import os
 import re
+
 import uvicorn
+from starlette.websockets import WebSocketState
 from fastapi import (
     Depends,
     FastAPI,
@@ -12,23 +16,16 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.responses import JSONResponse
+
+import isolation
 import settings
-from models import (
-    VMState,
-    VMRecord,
-)
-from implementations import (
-    RedisStore,
-    TTYBridge,
-    Runner,
-)
-
-from routes import vms_router
+from implementations import TTYBridge
 from middleware.security import verify_websocket_bearer_token
-
-
-store = RedisStore(settings.REDIS_URL, settings.REDIS_PREFIX)
-runner = Runner(store, settings.NODE_NAME)
+from models import (
+    VMRecord,
+    VMState,
+)
+from routes.vms import store, vms_router
 
 # ===== FastAPI app =====
 app = FastAPI(title="vm-service", version="0.1.0")
@@ -36,37 +33,43 @@ app = FastAPI(title="vm-service", version="0.1.0")
 
 @app.get("/health")
 async def health():
-    return JSONResponse({"ok": "True"})
+    isolation.check_policy()
+    return JSONResponse(
+        {
+            "ok": "True",
+            "accelerator": isolation.accelerator(),
+            "isolation": settings.VM_ISOLATION,
+            "network": settings.VM_NETWORK,
+            "private_uids": settings.VM_PRIVATE_UIDS,
+        }
+    )
+
+
+async def _terminal_input(bridge: TTYBridge, data: str) -> None:
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError):
+        raw = data
+
+    # Consume even malformed control messages, including before SSH is ready.
+    payload = raw.encode() if isinstance(raw, str) else raw
+    if payload.startswith(b"__RESIZE__"):
+        numbers = re.findall(rb"[0-9]+", payload[:64])
+        if len(numbers) >= 2:
+            width, height = map(int, numbers[:2])
+            if 0 < width <= 65535 and 0 < height <= 65535:
+                await bridge.resize(width, height)
+        return
+    await bridge.send(raw)
 
 
 @app.websocket(
     "/vms/{vm_id}/tty", dependencies=[Depends(verify_websocket_bearer_token)]
 )
 async def tty_ws(websocket: WebSocket, vm_id: str):
-    def _try_to_resize(raw: bytes):
-        # Any frame with this prefix is a control message: always consume it (return
-        # True) so it is never forwarded to the shell as keystrokes, even if the
-        # channel is not ready yet or the resize fails.
-        if not raw.startswith(b"__RESIZE__"):
-            return False
-        try:
-            s = raw.decode("ascii", errors="ignore")
-            # Extract first two integers in order (cols, rows)
-            nums = [int(n) for n in re.findall(r"\d+", s)]
-            if len(nums) < 2:
-                return True
-            chan = getattr(bridge, "chan", None)
-            if chan is None:
-                return True
-            chan.resize_pty(width=int(nums[0]), height=int(nums[1]))
-        except Exception as e:
-            print("Exception trying resizing", e)
-        return True
-
-    print("Initiating ws...")
     await websocket.accept()
     try:
-        vm: "VMRecord" = store.get(vm_id)
+        vm: VMRecord = await asyncio.to_thread(store.get, vm_id)
     except KeyError:
         await websocket.send_text("VM not found")
         await websocket.close()
@@ -85,28 +88,17 @@ async def tty_ws(websocket: WebSocket, vm_id: str):
 
     try:
         while True:
-            data = await websocket.receive_text()
-            # Try base64 path (frontend -> django -> vm-service uses base64 text frames)
-            try:
-                raw = base64.b64decode(data, validate=True)
-                # Control message: __RESIZE__ <cols>x<rows> (flexible separators)
-                if _try_to_resize(raw):
-                    continue
-                await bridge.send(raw)
-                continue
-            except Exception:
-                # Not valid base64; fall through as plain text
-                pass
-            # Fallback: treat as plain text (do not force newline)
-            await bridge.send(data)
+            await _terminal_input(bridge, await websocket.receive_text())
     except WebSocketDisconnect:
-        bridge.close()
+        pass
     except Exception:
+        logging.getLogger(__name__).warning(
+            "Terminal failed for %s", vm_id, exc_info=True
+        )
+        if websocket.application_state == WebSocketState.CONNECTED:
+            await websocket.close(code=1011)
+    finally:
         bridge.close()
-        try:
-            await websocket.close()
-        except Exception:
-            pass
 
 
 app.include_router(vms_router)

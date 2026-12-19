@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Iterable
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
+from django.utils import timezone
 from django.db import close_old_connections
 
+from vm_manager.observations import current_snapshot, record_state
+from vm_manager.capacity import policy_allows
 from vm_manager.models import Container, Node
-from vm_manager.vm_client import VMServiceClient, VMAction
+from vm_manager.vm_client import VMServiceClient
 from vm_manager.mixin import VMSyncMixin
+from vm_manager import lifecycle
 
 from internal_config.models import AuditLog
 
@@ -24,9 +29,13 @@ class Reconciler(VMSyncMixin):
       3) Persist any status hints set locally (e.g., provisioning after start)
     """
 
-    def __init__(self, stdout, stderr) -> None:
+    def __init__(self, stdout, stderr, *, dry_run=False) -> None:
+        self.dry_run = dry_run
         self.stdout = stdout
         self.stderr = stderr
+
+    def _get_service_by_node(self, node):
+        return VMServiceClient(node, blocking=not self.dry_run)
 
     def _service_for(self, c: Container) -> VMServiceClient | None:
         try:
@@ -42,7 +51,7 @@ class Reconciler(VMSyncMixin):
     ):
         try:
             _ = AuditLog.objects.create(
-                user=c.user if hasattr(c, "user_id") else None,
+                user=c.user,
                 action=action,
                 target_type="container",
                 target_id=str(c.pk),
@@ -53,10 +62,16 @@ class Reconciler(VMSyncMixin):
                 success=success,
             )
         except Exception:
-            pass
+            logging.getLogger(__name__).exception(
+                "Could not audit %s for VM %s", action, c.pk
+            )
 
     def _iter_batches(self, batch_size: int = 200) -> Iterable[list[Container]]:
-        qs = Container.objects.select_related("node", "user").all().order_by("pk")
+        qs = (
+            Container.objects.select_related("node", "user")
+            .filter(delete_requested_at__isnull=True)
+            .order_by("pk")
+        )
         batch: list[Container] = []
         for obj in qs.iterator(chunk_size=batch_size):
             batch.append(obj)
@@ -67,101 +82,78 @@ class Reconciler(VMSyncMixin):
             yield batch
 
     def reconcile_batch(self, objs: list[Container]) -> tuple[int, int]:
-        """
-        Reconcile a group of containers. Returns (actions_sent, updated_rows)
-        """
-        actions = 0
-        updated: list[Container] = []
-
-        # 1) Sync statuses with vm-service in bulk (per node)
-        changed = self._sync_statuses(objs)
-        if changed:
-            # Persist status updates fetched from vm-service
-            Container.objects.bulk_update(changed, ["status"], batch_size=200)
-
-        # 2) Enforce desired state
+        """Apply only confirmed observations that still match the user's intent."""
+        actions = updated = 0
+        now = timezone.now()
+        objs = [
+            c
+            for c in objs
+            if not c.delete_requested_at
+            and c.node.active
+            and (not c.expires_at or c.expires_at > now)
+            and (not c.control_until or c.control_until <= now)
+        ]
+        states = self._observations(objs, confirm_missing=True)
         for c in objs:
-            if not c.container_id or not c.node_id:
+            key = str(c.container_id)
+            if key not in states:
                 continue
-
-            desired = (c.desired_state or "running").strip()
-            status = (c.status or "").strip()
-
-            # Already desired
-            if (desired == "running" and status == "running") or (
-                desired == "stopped" and status == "stopped"
+            observed = states[key]
+            if not self.dry_run:
+                record_state(c, observed)
+            if c.desired_state == "running" and observed in (
+                None,
+                "stopped",
+                "error",
+                "created",
+                "creating",
             ):
+                action = "start"
+            elif c.desired_state == "stopped" and (
+                observed in ("running", "provisioning")
+                or (observed is None and c.status in ("running", "provisioning"))
+            ):
+                action = "stop"
+            else:
                 continue
-
+            if action == "start" and not policy_allows(c.node):
+                continue
+            if not current_snapshot(c).exists():
+                continue
+            if self.dry_run:
+                actions += 1
+                continue
             client = self._service_for(c)
-            if not client:
+            if client is None:
                 continue
-
             try:
-                if desired == "running" and status in (
-                    "stopped",
-                    "error",
-                    "created",
-                    "creating",
+                if not lifecycle.power(
+                    c, client, action, reconcile=True, missing=observed is None
                 ):
-                    # The node may have lost this VM's record (Redis cache wiped
-                    # on a vm-service restart) while we still hold it in Postgres.
-                    # Rebuild it from our specs so the start below doesn't 404.
-                    self.ensure_vm_record(c, client)
-                    _ = client.action_vm(
-                        str(c.container_id),
-                        VMAction(action="start", cleanup_disks=False),
-                    )
-                    actions += 1
-                    # Hint locally; the next sync will set real state
-                    c.status = "provisioning"
-                    updated.append(c)
-                    self._audit(
-                        "container.power_on",
-                        c,
-                        "Reconciler requested power on",
-                        True,
-                        {"container_id": c.container_id},
-                    )
-                elif desired == "stopped" and status == "running":
-                    _ = client.action_vm(
-                        str(c.container_id),
-                        VMAction(action="stop", cleanup_disks=False),
-                    )
-                    actions += 1
-                    # We can optimistically mark as stopping; next sync will confirm
-                    c.status = "stopped"
-                    updated.append(c)
-                    self._audit(
-                        "container.power_off",
-                        c,
-                        "Reconciler requested power off",
-                        True,
-                        {"container_id": c.container_id},
-                    )
-            except Exception as e:
+                    continue
+            except Exception as exc:
                 self._audit(
                     "container.real_status",
                     c,
-                    f"Action error during reconciliation: {e}",
+                    f"Action failed: {type(exc).__name__}",
                     False,
                     {
-                        "container_id": c.container_id,
-                        "desired": desired,
-                        "status": status,
+                        "container_id": key,
+                        "desired": c.desired_state,
+                        "status": c.status,
                     },
                 )
-                # Keep going with other containers
-
-        # 3) Persist local hints
-        if updated:
-            try:
-                _ = Container.objects.bulk_update(updated, ["status"], batch_size=200)
-            except Exception:
-                # Best effort; continue
-                pass
-
-        return actions, len(updated)
+                continue
+            actions += 1
+            updated += 1
+            self._audit(
+                "container.power_on" if action == "start" else "container.power_off",
+                c,
+                f"Reconciler requested {action}",
+                True,
+                {"container_id": key},
+            )
+        return actions, updated
 
     def reconcile_once(self) -> tuple[int, int, int]:
         """
@@ -194,7 +186,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--container-ids",
             dest="container_ids",
-            help="Only reconcile the specified container_id",
+            help="Only reconcile these comma-separated container primary keys",
         )
         parser.add_argument(
             "--loop",
@@ -235,48 +227,17 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         dry_run = bool(options.get("dry_run"))
-        container_ids = []
-        try:
-            container_ids = options.get("container_ids", "").split(",")
-        except:
-            ...
-
-        reconciler = Reconciler(self.stdout, self.stderr)
-
-        if dry_run:
-            # For simplicity, just run normal pass but do not send actions nor persist hints
-            # We simulate by monkey-patching methods; kept minimal to avoid complexity.
-            orig_sync = reconciler._sync_statuses
-            _ = reconciler.reconcile_batch
-
-            def _dry_sync(objs: list[Container]):
-                # Still sync from vm-service to show what would change
-                return orig_sync(objs)
-
-            def _dry_reconcile(objs: list[Container]):
-                # Compute but avoid calling vm-service; do not persist local hints
-                actions = 0
-                _ = reconciler._sync_statuses(objs)
-                # no DB write here
-                for c in objs:
-                    desired = (c.desired_state or "running").strip()
-                    status = (c.status or "").strip()
-                    if desired == "running" and status in (
-                        "stopped",
-                        "error",
-                        "created",
-                        "creating",
-                    ):
-                        actions += 1
-                    elif desired == "stopped" and status == "running":
-                        actions += 1
-                return actions, 0
-
-            reconciler._sync_statuses = _dry_sync  # type: ignore
-            reconciler.reconcile_batch = _dry_reconcile  # type: ignore
-
-        ids = [i for i in container_ids if str(i).strip()]
-        if len(ids) > 0:
+        reconciler = Reconciler(self.stdout, self.stderr, dry_run=dry_run)
+        ids = [
+            i.strip()
+            for i in (options.get("container_ids") or "").split(",")
+            if i.strip()
+        ]
+        if options.get("container_ids") is not None and not ids:
+            raise CommandError(
+                "--container-ids requires at least one container primary key"
+            )
+        if ids:
             # NOTE: filter(), not get(pk__in=...): get() raises MultipleObjectsReturned
             # for more than one id, and this command is invoked with ALL of a user's
             # container pks at once (e.g. ResourceQuota.save on deactivation), so get()

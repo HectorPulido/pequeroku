@@ -34,7 +34,7 @@ def load_project_doc(config) -> str | None:
     from .tools.vm import client_for_config
 
     client, cid = client_for_config(config)
-    if client is None:
+    if client is None or cid is None:
         return None
     workdir = getattr(config, "workdir", "/app") or "/app"
     for name in INSTRUCTION_FILES:
@@ -45,10 +45,43 @@ def load_project_doc(config) -> str | None:
             continue
         if not isinstance(resp, dict) or not resp.get("found"):
             continue
-        content = (resp.get("content") or "").strip()
+        content = str(resp.get("content") or "").strip()
         if not content:
             continue
         if len(content) > MAX_DOC_CHARS:
             content = content[:MAX_DOC_CHARS] + "\n\n[instructions truncated]"
         return f"{INSTRUCTIONS_HEADER.format(path=path)}\n{content}"
     return None
+
+
+def list_manifests(config, *roots):
+    """List skill and custom tool directories in a single VM request."""
+    from .tools.vm import client_for_config
+    from vm_manager.vm_client import VMPaths
+
+    try:
+        client, cid = client_for_config(config)
+        if client is None or cid is None:
+            return []
+        entries = client.list_dirs(cid, VMPaths(paths=list(roots), depth=2))
+        return entries if isinstance(entries, list) else []
+    except Exception:
+        return []
+
+
+def manifest_paths(entries, root, filename):
+    """Yield only direct child manifests, sorted and deduplicated."""
+    paths = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("path_type") != "file":
+            continue
+        path = entry.get("path")
+        if not isinstance(path, str) or posixpath.basename(path) != filename:
+            continue
+        folder = posixpath.dirname(path)
+        if posixpath.dirname(folder) == root and posixpath.basename(folder) not in (
+            ".",
+            "..",
+        ):
+            paths.add(path)
+    return sorted(paths)

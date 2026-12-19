@@ -5,6 +5,7 @@ full CRUD with upsert-by-id on save and edit, and exact-id delete.
 from __future__ import annotations
 
 import json
+import pytest
 from types import SimpleNamespace
 
 from ai_services.minicode.config import Config
@@ -27,6 +28,11 @@ class FakeVMClient:
             "length": len(self.fs.get(path, "")),
             "found": path in self.fs,
         }
+
+    def execute_sh(self, cid, command):
+        tmp, dest = [v.split("=", 1)[1] for v in command.splitlines()[:2]]
+        self.fs[dest] = self.fs.pop(tmp)
+        return {"ok": True, "stdout": "saved", "exit_code": 0}
 
     def upload_files(self, cid, payload):
         for vf in payload.files:
@@ -138,11 +144,15 @@ def test_read_lists_saved_memories():
     assert "- [db]" in out and "Postgres 16" in out
 
 
-def test_read_tolerates_corrupt_json():
+def test_corrupt_memory_is_not_overwritten():
     client = FakeVMClient()
     client.fs[_MEMORY_PATH] = "{ not valid json"
     ctx = make_ctx(client)
-    assert m.ReadMemoryTool().execute({}, ctx) == "(no memories saved yet)"
+    with pytest.raises(m.StorageError):
+        m.ReadMemoryTool().execute({}, ctx)
+    with pytest.raises(m.StorageError):
+        m.SaveMemoryTool().execute({"id": "test", "content": "new"}, ctx)
+    assert client.fs[_MEMORY_PATH] == "{ not valid json"
 
 
 # --------------------------------------------------------------------------- #

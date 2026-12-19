@@ -82,7 +82,7 @@ def test_quota_credits_accounting_with_running_containers_and_legacy():
     assert quota.credits_left() == 1
 
 
-def test_container_save_syncs_resources_from_type_on_create_and_update():
+def test_container_snapshots_resources_only_on_creation():
     user = create_user("charlie")
     node = create_node()
 
@@ -109,18 +109,12 @@ def test_container_save_syncs_resources_from_type_on_create_and_update():
     assert c.vcpus == 1
     assert c.disk_gib == 8
 
-    # Change to t2 and save; resources should sync to t2 values
+    # Changing a plan is not a disk resize.
     c.container_type = t2
-    # Put arbitrary values; save() should overwrite them based on type
-    c.memory_mb = 2048
-    c.vcpus = 16
-    c.disk_gib = 123
     c.save()
     c.refresh_from_db()
     assert c.container_type_id == t2.id
-    assert c.memory_mb == 512
-    assert c.vcpus == 2
-    assert c.disk_gib == 20
+    assert (c.memory_mb, c.vcpus, c.disk_gib) == (128, 1, 8)
 
 
 def test_new_quota_auto_assigns_public_container_types():

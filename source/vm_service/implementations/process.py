@@ -44,6 +44,15 @@ def _run(cli: paramiko.SSHClient, command: str, timeout: int = 15) -> tuple[str,
     )
 
 
+def _parse_pid(output: str) -> int | None:
+    tokens = output.split()
+    if tokens and re.fullmatch(r"[0-9]{1,10}", tokens[-1]):
+        pid = int(tokens[-1])
+        if pid > 1:
+            return pid
+    return None
+
+
 def _read_pid_file(vm: VMRecord, pidf: str) -> int | None:
     """Best-effort recovery of a launched job's PID from its ``.pid`` file.
 
@@ -58,10 +67,7 @@ def _read_pid_file(vm: VMRecord, pidf: str) -> int | None:
             out, _ = _run(conn.cli, f"cat {shlex.quote(pidf)} 2>/dev/null")
     except Exception:
         return None
-    tokens = out.strip().split()
-    if tokens and tokens[-1].isdigit():
-        return int(tokens[-1])
-    return None
+    return _parse_pid(out)
 
 
 def start_process(vm: VMRecord, command: str, cwd: str = "/app") -> dict[str, object]:
@@ -72,62 +78,38 @@ def start_process(vm: VMRecord, command: str, cwd: str = "/app") -> dict[str, ob
 
     # Write the command to a script file via SFTP to avoid all shell-quoting
     # issues with the (possibly multi-line) user command.
-    script = f"#!/usr/bin/env bash\ncd {shlex.quote(cwd)}\n{command}\n"
+    script = f"#!/usr/bin/env bash\n{command}\n"
+    # Background setsid itself, not a compound 'cd && ...' subshell whose
+    # PID can differ from the process group we later need to signal.
     launch = (
-        f"cd {shlex.quote(cwd)} && "
+        f"cd {shlex.quote(cwd)} || exit 1; "
         f"setsid bash {shlex.quote(cmdf)} > {shlex.quote(log)} 2>&1 < /dev/null & "
         f"PID=$!; echo $PID > {shlex.quote(pidf)}; echo $PID"
     )
-
-    out = ""
-    launched = False
+    reason = "Could not start process"
+    pid = None
     try:
         with borrow(vm) as conn:
-            cli, sftp = conn.cli, conn.sftp
-            _run(cli, f"mkdir -p {shlex.quote(JOBS_DIR)}")
-            # pyrefly: ignore  # missing-attribute
-            with sftp.file(cmdf, "w") as f:
+            _run(conn.cli, f"mkdir -p {shlex.quote(JOBS_DIR)}")
+            if conn.sftp is None:
+                raise ConnectionError("SFTP unavailable")
+            with conn.sftp.file(cmdf, "w") as f:
                 f.write(script)
-            out, _err = _run(cli, launch)
-            launched = True
-    except Exception as e:
-        # The launch round-trip itself failed. Because the job is detached, it may
-        # ALREADY be running (the failure can hit after fork, while reading stdout).
-        # Recover its PID from the pid file before declaring failure — otherwise the
-        # caller relaunches and a second `apt-get`/`pip` collides on the dpkg lock.
-        pid = _read_pid_file(vm, pidf)
-        if pid is not None:
-            return {
-                "ok": True,
-                "job_id": job_id,
-                "pid": pid,
-                "log_path": log,
-                "reason": "",
-            }
-        return {
-            "ok": False,
-            "job_id": job_id,
-            "pid": None,
-            "log_path": log,
-            "reason": f"Process error: {e}",
-        }
+            out, _ = _run(conn.cli, launch)
+            pid = _parse_pid(out)
+    except Exception as exc:
+        reason = f"Process error: {exc}"
 
-    pid: int | None = None
-    tokens = out.strip().split()
-    if tokens and tokens[-1].isdigit():
-        pid = int(tokens[-1])
-    # Launch ran but the PID echo was lost (slow flush / truncated read). The job is
-    # detached and almost certainly up; recover from the pid file so a transient read
-    # glitch doesn't masquerade as a launch failure and trigger a duplicate run.
-    if pid is None and launched:
+    # A lost SSH response can mean the job is already running. Recover its
+    # recorded PID on a fresh loan, never run the command a second time.
+    if pid is None:
         pid = _read_pid_file(vm, pidf)
-
     return {
         "ok": pid is not None,
         "job_id": job_id,
         "pid": pid,
         "log_path": log,
-        "reason": "" if pid is not None else "Could not start process",
+        "reason": "" if pid is not None else reason,
     }
 
 
@@ -188,8 +170,7 @@ def process_status(
         if len(parts) >= 3 and parts[0] == "STATUS":
             if parts[1] in ("running", "exited", "unknown"):
                 status = parts[1]
-            if parts[2].isdigit() and int(parts[2]) > 0:
-                pid = int(parts[2])
+            pid = _parse_pid(parts[2])
         elif len(parts) >= 2 and parts[0] == "SIZE" and parts[1].isdigit():
             log_size = int(parts[1])
 
@@ -209,13 +190,14 @@ def stop_process(vm: VMRecord, job_id: str) -> dict[str, object]:
     pidf = f"{JOBS_DIR}/{job_id}.pid"
 
     cmd = (
-        f"if [ -f {shlex.quote(pidf)} ]; then PID=$(cat {shlex.quote(pidf)}); "
-        f'kill -TERM -"$PID" 2>/dev/null || kill -TERM "$PID" 2>/dev/null; '
-        f"echo STOPPED; else echo NOJOB; fi"
+        f"PID=$(cat {shlex.quote(pidf)} 2>/dev/null); "
+        'case "$PID" in ""|*[!0-9]*|0*|1) echo NOJOB ;; '
+        '*) if kill -TERM -"$PID" 2>/dev/null || kill -TERM "$PID" 2>/dev/null; '
+        "then echo STOPPED; else echo NOJOB; fi ;; esac"
     )
     with borrow(vm) as conn:
         out, _ = _run(conn.cli, cmd)
-    ok = "STOPPED" in out
+    ok = out.strip() == "STOPPED"
     return {
         "ok": ok,
         "job_id": job_id,

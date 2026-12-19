@@ -54,7 +54,9 @@ class ContainerCreateSerializer(serializers.Serializer):
     type = serializers.CharField(
         help_text="Container type id (int) or name (e.g. 'small')."
     )
-    name = serializers.CharField(required=False, allow_blank=True, default="")
+    name = serializers.CharField(
+        max_length=Container.NAME_LIMIT, required=False, allow_blank=True, default=""
+    )
     ttl_seconds = serializers.IntegerField(
         required=False,
         min_value=1,

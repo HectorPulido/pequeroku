@@ -25,18 +25,24 @@ export class MockTerminalWebService {
 	}
 
 	public send(payload: string | ArrayBuffer) {
-		if (this.closed || !this.listener) return;
+		if (this.closed || !this.listener) return false;
 		if (typeof payload === "string") {
 			const trimmed = payload.replace(/\r?\n/g, "").trim();
 			const echo = trimmed ? `${this.prefix} you typed: ${trimmed}\r\n$ ` : "$ ";
 			setTimeout(() => {
 				this.listener?.(createMessage(`\r\n${echo}`));
 			}, 50);
-			return;
+			return true;
 		}
 		this.listener(createMessage("\r\n[mock terminal received binary data]\r\n$ "));
+		return true;
 	}
 
+	public async waitOpen() {
+		if (!this.connected) await new Promise((resolve) => setTimeout(resolve, 15));
+		if (!this.isConnected()) throw new Error("Disconnected");
+	}
+	reconnect() {}
 	public sendResize(_cols: number, _rows: number) {
 		// No-op in mock mode; geometry only matters against a real PTY.
 	}

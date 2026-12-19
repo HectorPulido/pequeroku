@@ -64,14 +64,14 @@ def _resolve_use_cloud_init(base_image: str) -> "tuple[bool, str]":
          tag a golden with `build-golden.sh --write-meta-only` or set the env var.
     """
     raw = os.environ.get("VM_USE_CLOUD_INIT")
-    if raw is not None:
+    if raw is not None and raw.strip():
         return _truthy(raw), "env override"
 
     meta_path = f"{base_image}.meta.json"
     try:
         with open(meta_path, encoding="utf-8") as fh:
             meta = json.load(fh)
-        golden = meta.get("golden")
+        golden = meta.get("golden") if isinstance(meta, dict) else None
         if golden is True:
             return False, f"golden metadata ({meta_path})"
         if golden is False:
@@ -107,3 +107,13 @@ except Exception as e:
 
 VM_RUN_AS_UID = vm_run_as_uid
 VM_RUN_AS_GID = vm_run_as_gid
+
+# The managed entrypoint installs matching UID-based egress rules before startup.
+VM_MANAGED = os.environ.get("PEQUEROKU_MANAGED") == "1"
+VM_ISOLATION = os.environ.get("VM_ISOLATION", "auto").strip().lower()
+if VM_ISOLATION not in {"auto", "shared"}:
+    raise ValueError("VM_ISOLATION must be auto or shared")
+VM_NETWORK = os.environ.get("VM_NETWORK", "internet").strip().lower()
+if VM_NETWORK not in {"internet", "offline"}:
+    raise ValueError("VM_NETWORK must be internet or offline")
+VM_PRIVATE_UIDS = VM_MANAGED and os.environ.get("PEQUEROKU_PRIVATE_UIDS") == "1"

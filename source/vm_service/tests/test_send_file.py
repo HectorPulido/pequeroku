@@ -44,7 +44,7 @@ class DummyCLI:
         self.status = status
         self.stdout = stdout
         self.stderr = stderr
-        self.last_command = None
+        self.last_command: str | None = None
 
     def exec_command(self, cmd: str, timeout=None):
         self.last_command = cmd
@@ -154,7 +154,7 @@ def test_prepare_vm_clean_calls_clean_dest(monkeypatch, tmp_path):
     sftp = MemSFTP()
     cli = DummyCLI()
 
-    called = {"args": None}
+    called: dict[str, object] = {"args": None}
 
     def _clean_dest_spy(cli_arg, dest_path):
         called["args"] = (cli_arg, dest_path)
@@ -258,8 +258,8 @@ def test_send_files_text_and_b64_and_chmod_fallback(monkeypatch, tmp_path):
 
     # Fallback chmod via _run_and_check called for each file
     assert len(chmod_cmds) == 2
-    assert any("chmod 0o644 /app/a.txt" in cmd for cmd in chmod_cmds)
-    assert any("chmod 0o640 /app/b.txt" in cmd for cmd in chmod_cmds)
+    assert any("chmod 644 /app/a.txt" in cmd for cmd in chmod_cmds)
+    assert any("chmod 640 /app/b.txt" in cmd for cmd in chmod_cmds)
 
 
 def test_create_dir_success(monkeypatch, tmp_path):
@@ -270,7 +270,7 @@ def test_create_dir_success(monkeypatch, tmp_path):
 
     resp = sf.create_dir(vm, "/data/new")
     assert resp.ok is True
-    assert "mkdir -p" in cli.last_command
+    assert cli.last_command and "mkdir -p" in cli.last_command
 
 
 def test_create_dir_failure(monkeypatch, tmp_path):
@@ -295,7 +295,9 @@ def test_sftp_mkdirs_creates_nested(monkeypatch):
 
     monkeypatch.setattr(sftp, "mkdir", mkdir_spy)
 
-    sf._sftp_mkdirs(sftp, "/a/b/c")
+    from unittest.mock import Mock
+
+    sf._sftp_mkdirs(Mock(wraps=sftp), "/a/b/c")
     # Expect nested directories created in order
     assert "/a" in created
     assert "/a/b" in created

@@ -183,23 +183,19 @@ class VMServiceClient:
             return
 
         if healthy:
-            self.node.healthy = True
+            self._record_health(True)
+        else:
+            self.refresh_health()
+
+    def _record_health(self, healthy: bool) -> None:
+        self.node.healthy = healthy
+        fields = ["healthy"]
+        if healthy:
             self.node.heartbeat_at = timezone.now()
-            self.node.save()
-            return
-        # if not healthy
-        try:
-            health = self.get_health()
-            health_data: dict[str, str] = cast(dict[str, str], health.json())
-            if health.ok:
-                self.node.healthy = health_data["ok"] == "True"
-                self.node.heartbeat_at = timezone.now()
-            else:
-                self.node.healthy = False
-        except:
-            self.node.healthy = False
-        finally:
-            self.node.save()
+            fields.append("heartbeat_at")
+        Node.objects.filter(pk=self.node.pk, node_host=self.node.node_host).update(
+            **{field: getattr(self.node, field) for field in fields}
+        )
 
     def get_health(self) -> requests.Response:
         """GET /health"""
@@ -222,10 +218,7 @@ class VMServiceClient:
             ok = bool(resp.ok) and str(cast(dict, resp.json()).get("ok")) == "True"
         except Exception:
             ok = False
-        self.node.healthy = ok
-        if ok:
-            self.node.heartbeat_at = timezone.now()
-        self.node.save(update_fields=["healthy", "heartbeat_at"])
+        self._record_health(ok)
         return ok
 
     def list_vms(self) -> list[dict[str, object]]:
@@ -269,13 +262,13 @@ class VMServiceClient:
         )
         return cast(dict[str, object], self._handle(resp))
 
-    def get_vms(self, vm_ids: list[str]) -> dict[str, object]:
+    def get_vms(self, vm_ids: list[str]) -> list[dict[str, object]] | dict[str, object]:
         """GET /vms/list/{vm_ids}"""
         query = ",".join(vm_ids)
         resp = self.session.get(
             self._url(f"/vms/list/{query}"), headers=self.headers, timeout=self.timeout
         )
-        return cast(dict[str, object], self._handle(resp))
+        return cast(list[dict[str, object]] | dict[str, object], self._handle(resp))
 
     def get_vm(self, vm_id: str) -> dict[str, object]:
         """GET /vms/{vm_id} — Obtiene una VM por id."""
@@ -314,12 +307,17 @@ class VMServiceClient:
         )
         return cast(dict[str, object], self._handle(resp))
 
-    def delete_vm(self, vm_id: str) -> dict[str, object]:
+    def delete_vm(self, vm_id: str) -> dict[str, object] | None:
         """DELETE /vms/{vm_id} — Elimina (o apaga y borra) una VM."""
         resp = self.session.delete(
             self._url(f"/vms/{vm_id}"), headers=self.headers, timeout=self.timeout
         )
-        return cast(dict[str, object], self._handle(resp))
+        data = self._handle(resp)
+        if resp.status_code == 204:
+            return None
+        if resp.status_code != 200 or not isinstance(data, dict):
+            raise requests.RequestException("VM deletion not confirmed")
+        return data
 
     def action_vm(self, vm_id: str, action: VMAction) -> dict[str, object]:
         """POST /vms/{vm_id}/actions — Ejecuta acción (start/stop/reboot)."""

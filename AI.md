@@ -2,7 +2,7 @@
 
 This document explains, end to end, how Pequeroku's AI system works: the
 **Pequenin** assistant, an autonomous coding agent that operates the user's VM
-(read/edit files, run commands, bring services up) from a chat inside the IDE.
+(read/edit files, run commands, bring services up) from AI Studio, accessible through the dashboard and the IDE.
 
 > Audience: anyone about to touch the agent, the consumer, the tools or the VM
 > access layer. File paths are relative to `source/`.
@@ -23,7 +23,7 @@ The "brain" (LLM + agentic loop) runs inside web_service; the "hands"
 VM. The front end (React) only talks to web_service.
 
 ```
-Browser (React, AiAssistantPanel)
+Browser (React, AiStudio)
    │  WebSocket  /ws/ai/<container_pk>/
    ▼
 web_service · AIConsumer (Channels)         ── auth, quota, conversations, streaming
@@ -42,23 +42,25 @@ VM Debian  ── /app (user's workspace)
 ## 2. Message flow (end-to-end)
 
 1. The browser opens `wss://…/ws/ai/<container_pk>/`. `AIConsumer.connect()`
-   (`ai_services/ai_consumers.py`) validates the user, the **daily quota**
-   (`ResourceQuota.ai_uses_left_today()`), container ownership, resolves the
-   **active conversation** (pointer in the DB) and replays its history.
-2. The user sends `{"text": "..."}`. The consumer checks the quota and calls
-   **`run_pipeline(...)`** (`ai_services/minicode/frontends/pipeline.py`).
-3. `run_pipeline` runs **everything blocking on a thread** (`asyncio.to_thread`):
-   it builds minicode's `Config` (credentials from the `Config` table,
-   `workdir=/app`, the `container`), creates the `LLM` and runs `Agent.run()`.
-4. `Agent.run()` is a **generator**: it `yield`s events
-   (`AssistantTextDelta`, `ToolCallStarted`, `ToolResult`, `Usage`, …). The bridge
-   marshals each event onto the event loop and fires the consumer's async
-   callbacks, which forward them to the browser as WS messages. This does **not**
-   block the Channels loop.
-5. Each agent tool calls **vm_service** via `VMServiceClient`, which runs the
-   operation inside the VM over SSH.
-6. When the turn ends, the consumer records `AIUsageLog` (tokens), persists the
-   conversation (a file in the VM) and returns the remaining quota.
+   checks the user, active quota and VM ownership. It loads the conversation
+   selected in the database and replays the VM history, even at zero uses left.
+2. A chat message starts one task per socket. Before running the model, the
+   consumer reserves a daily use under a short quota row lock in PostgreSQL.
+   The socket can still receive cancellation and disconnect events.
+3. `run_pipeline` uses a worker thread for synchronous operations. It loads
+   configuration and project context once per turn. The agent repairs history
+   and builds its system prompt and tool schemas once per run.
+4. The bridge sends the first text delta immediately. It flushes buffered
+   deltas at 32 fragments, on a new arrival after 16 ms, or before the next
+   structured event or end of stream. Each delivery waits for the async callback
+   to preserve ordering and limit queued work.
+5. VM tools use `VMServiceClient`. The access callback supplied by the WebSocket
+   middleware is checked again before model steps, tool execution and VM requests
+   made through the agent's client.
+6. On completion the consumer updates the reserved log with the model and usage,
+   checks access again and saves the conversation in the VM. The client receives
+   the confirmed history and remaining quota. The worker closes its per-turn
+   model, MCP and VM sessions on exit.
 
 
 ## 3. The `minicode` engine (`ai_services/minicode/`)
@@ -121,16 +123,15 @@ The VM bridge (client, path resolution, auditing) lives in `tools/vm.py`.
 { "run": "<shell command>", "port": <int> }
 ```
 
-- **`run`** — the IDE's **Run** button saves the files and **pastes the command
+- **`run`** — the IDE's **Run** button saves the active tab, reloads the run configuration and **pastes the command
   into the interactive terminal** (it does not launch it detached). That's why it
   must be **non-blocking** (`… &`, `setsid -f`, `nohup … &`, `docker compose up -d`);
   otherwise it freezes the terminal.
-- **`port`** — the mini-browser previews by running **inside the VM**
-  `curl http://localhost:<port>/<path>` and proxying the HTML/CSS/JS (rewriting
-  absolute URLs) — see `web_service/vm_manager/proxy_browser_utils.py`. The
-  service must listen on that port (bind `0.0.0.0`) and respond quickly.
-- A fresh workspace is seeded with `readme.txt` + `config.json` (the `default`
-  template); a workspace **reset** deletes everything in `/app` **except those two**.
+- **`port`** selects the preferred preview port. The embedded browser checks
+  the launch endpoint and loads it in a frame. Django issues a ticket for the
+  isolated preview origin. The VM application must listen on the selected port.
+- A fresh workspace is seeded with `readme.txt` and `config.json` from the default
+  template. A workspace reset removes everything else in `/app`.
 
 The agent is instructed (in `prompts.py`) to keep `config.json` correct and to
 bring up/verify services with `bash(background=true)` + `process`.
@@ -208,7 +209,7 @@ turn, with no persistent session process**:
   destination independently.
 - Everything is **sync** (`requests`), matching the worker-thread model — no async
   bridge, no new dependency. Best-effort: a bad/slow server is skipped and never breaks
-  the turn (but each declared server adds one connect + `tools/list` round-trip/turn).
+  the turn. Discovery follows up to ten pages per server and stops on repeated cursors.
 
 
 ## 5.7 Custom tools (per-VM)
@@ -256,6 +257,13 @@ endpoint).
 On connect, the consumer reads the pointer (DB), loads that conversation (VM)
 and replays its history. `/clear` clears the active conversation.
 
+The WebSocket and long-term memory tools stage writes beside the destination.
+The guest takes a short directory lock with `flock` and checks the previous
+SHA-256 digest before replacing an existing file. New files use an exclusive
+hard link. If the guest cannot confirm the save, the client gets an error.
+Copy unsaved text before reloading a conflicting conversation. Other editors
+that ignore the lock can still race with publication.
+
 > Note: the content is VM-only on purpose (no DB backup). The pointer is durable
 > in the DB so reconnecting doesn't depend on the VM.
 
@@ -268,6 +276,8 @@ and replays its history. `/clear` clears the active conversation.
 | `{"text": "..."}` | Chat message in the active conversation (consumes quota) |
 | `"/clear"` (as `text`) | Clears the active conversation |
 | `"/init"` (as `text`) | Generates/improves `/app/AGENTS.md` (a normal AI turn; consumes quota) |
+| `{"action":"cancel"}` | Stops further steps of the current turn. An already dispatched operation may still complete. |
+| `{"action":"fork_conversation","index":N}` | Copies history up to, excluding, the selected user message |
 | `{"action":"list_conversations"}` | Returns `conversations` |
 | `{"action":"new_conversation"}` | Creates the next id and switches to it |
 | `{"action":"switch_conversation","id":N}` | Loads N and replays its history |
@@ -363,9 +373,12 @@ same machine layer.
 - **LLM credentials**: the `Config` table (`internal_config`) with
   `openai_api_key`, `openai_api_url`, `openai_model`. The pipeline reads them per
   request (the ai_service stays stateless).
-- **Quota**: `ResourceQuota.ai_uses_left_today()` limits uses/day; each turn
-  records `AIUsageLog` (model + tokens).
-- **Model**: `agent.model` is read from `Config` (default `gpt-4o`).
+- **Quota** uses `ResourceQuota.ai_uses_left_today()` and one `AIUsageLog` per
+  admitted turn. Cancellation or failure after reservation consumes that use.
+  Interrupted turns can have incomplete token counts. History actions are free.
+- The usage log records the model configured for the run. The default is `gpt-4o`.
+  Providers explicitly rejecting `stream_options` with HTTP 400 or 422 get one
+  retry without that field. Missing usage is estimated locally.
 
 
 ## 11. File map (the essentials)
@@ -383,6 +396,8 @@ web_service/
       mcp.py                   # remote MCP servers (/app/.pequenin/mcp.json) → per-turn tools
       custom_tools.py          # user-defined tools (/app/.pequenin/tools/) run in the VM → per-turn tools
       frontends/pipeline.py    # run_pipeline + agent (Django/Channels bridge)
+      frontends/timeline.py    # shared tool events for streaming and replay
+      storage.py               # staged writes and revision checks inside the VM
       tools/                   # read/write/edit/glob/grep/shell/process/internet/task/todo/skill/vm
   vm_manager/
     views.py                   # ContainersViewSet (incl. conversation endpoints + curl/preview)
@@ -390,7 +405,9 @@ web_service/
     proxy_browser_utils.py     # preview proxy (curl inside the VM + URL rewriting)
   internal_config/models.py    # Config, AIMemory (pointer), AIUsageLog
   pequeroku/routing.py         # WS route /ws/ai/<pk>/
-  front-react/src/components/ide/AiAssistantPanel.tsx   # the IDE chat
+  front-react/src/pages/AiStudio.tsx     # interface opened from the dashboard or IDE
+  front-react/src/hooks/useAiChat.ts     # WebSocket lifecycle and actions
+  front-react/src/lib/chatTimeline.ts    # live and replayed rows
 
 vm_service/
   routes/vms.py                # REST endpoints (files/exec/search/process/listening-ports/tty)
@@ -416,9 +433,9 @@ vm_service/
   LLM calls; adjustable in `minicode/config.py`.
 - **`AGENTS.md` and skills are VM files**: `/app/AGENTS.md` and
   `/app/.pequenin/skills/` persist with the workspace but are wiped on a workspace
-  reset (regenerate `AGENTS.md` with `/init`). Loading them adds one `read-file` plus
-  one `list-dirs` per turn (best-effort; a VM hiccup degrades to "no project context"
-  without failing the turn).
+  reset (regenerate `AGENTS.md` with `/init`). Discovery shares one directory listing
+  between skills and custom tools. Project instructions and individual manifests
+  still require separate reads. Missing context does not prevent the turn.
 - **MCP is remote-only + best-effort**: only HTTP servers in `/app/.pequenin/mcp.json`
   (header auth; no stdio, no OAuth). Each declared server adds a connect + `tools/list`
   round-trip per turn, user URLs to private hosts are blocked (SSRF guard), and big

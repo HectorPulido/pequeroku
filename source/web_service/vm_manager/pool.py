@@ -20,11 +20,18 @@ until claimed).
 
 from __future__ import annotations
 
+import logging
+
 from django.contrib.auth import get_user_model
 from django.db import transaction
+from django.db.models import Count, F, Q
+from django.utils import timezone
 
-from .models import Container, ContainerType, Node
-from .vm_client import VMServiceClient, VMCreate
+from .provisioning import provision
+from . import lifecycle
+from .capacity import NoNodeAvailable
+from .models import Container, ContainerType, Node, NodeReservation
+from .vm_client import VMServiceClient
 
 # System user that owns unclaimed warm-pool VMs.
 POOL_USERNAME = "__pool__"
@@ -48,33 +55,18 @@ def provision_container(
     is_pool: bool,
     name: str | None = None,
 ) -> Container:
-    """
-    Boot a brand-new VM on ``node`` for container type ``ct`` and persist its row.
-
-    Shared by the warm-pool replenisher (``is_pool=True``, owned by the pool user)
-    and the on-demand fallback path. ``Container.save()`` derives memory/vcpus/disk
-    from ``ct`` and the resource quota from ``user``.
-    """
-    service = VMServiceClient(node)
-    vm = service.create_vm(
-        VMCreate(
-            vcpus=int(ct.vcpus),
-            mem_mib=int(ct.memory_mb),
-            disk_gib=int(ct.disk_gib),
-        )
-    )
-    return Container.objects.create(
-        name=name or "",
-        user=user,
-        container_id=vm["id"],
-        status="creating",
-        memory_mb=int(ct.memory_mb),
-        vcpus=int(ct.vcpus),
-        disk_gib=int(ct.disk_gib),
+    return provision(
         node=node,
-        container_type=ct,
+        user=user,
+        ct=ct,
+        client_factory=VMServiceClient,
+        name=name,
         is_pool=is_pool,
     )
+
+
+def _matching_size(ct):
+    return {"vcpus": ct.vcpus, "memory_mb": ct.memory_mb, "disk_gib": ct.disk_gib}
 
 
 def claim_warm_container(
@@ -82,6 +74,8 @@ def claim_warm_container(
     user,
     ct: ContainerType,
     candidate_nodes: list[Node],
+    expires_at=None,
+    first_start=True,
     name: str | None = None,
 ) -> Container | None:
     """
@@ -102,12 +96,20 @@ def claim_warm_container(
 
     with transaction.atomic():
         warm = (
-            Container.objects.select_for_update(skip_locked=True)
+            Container.objects.select_for_update(skip_locked=True, of=("self",))
+            .filter(
+                lifecycle.available(timezone.now()), Container.unexpired(timezone.now())
+            )
             .filter(
                 is_pool=True,
+                delete_requested_at__isnull=True,
+                **_matching_size(ct),
                 status=Container.Status.RUNNING,
                 container_type=ct,
                 node_id__in=node_ids,
+                node__active=True,
+                node__healthy=True,
+                desired_state="running",
             )
             .order_by("created_at")
             .first()
@@ -115,17 +117,57 @@ def claim_warm_container(
         if warm is None:
             return None
 
+        warm.expires_at = expires_at
+        warm.first_start = first_start
         warm.is_pool = False
         warm.user = user
         if name:
             warm.name = name
-        warm.save()
+        warm.save(
+            update_fields=["expires_at", "first_start", "is_pool", "user", "name"]
+        )
         return warm
 
 
 def warm_count(node: Node, ct: ContainerType) -> int:
     """Warm VMs of ``ct`` currently on ``node`` (any status, so in-flight ones count)."""
-    return Container.objects.filter(is_pool=True, node=node, container_type=ct).count()
+    return Container.objects.filter(
+        is_pool=True,
+        node=node,
+        container_type=ct,
+        delete_requested_at__isnull=True,
+        **_matching_size(ct),
+    ).count()
+
+
+def _matching_pool(nodes):
+    return Container.objects.filter(
+        node__in=nodes,
+        is_pool=True,
+        delete_requested_at__isnull=True,
+        vcpus=F("container_type__vcpus"),
+        memory_mb=F("container_type__memory_mb"),
+        disk_gib=F("container_type__disk_gib"),
+    )
+
+
+def pool_summary(nodes):
+    """Report claimable VMs separately from failures and work still in progress."""
+    now = timezone.now()
+    ready = Q(
+        lifecycle.available(now),
+        Container.unexpired(now),
+        status="running",
+        desired_state="running",
+    )
+    return _matching_pool(nodes).aggregate(
+        ready=Count("pk", filter=ready),
+        preparing=Count(
+            "pk", filter=Q(status__in=("created", "creating", "provisioning"))
+        ),
+        failed=Count("pk", filter=Q(status="error")),
+        total=Count("pk"),
+    )
 
 
 def replenish_pools(nodes: list[Node]) -> int:
@@ -135,20 +177,39 @@ def replenish_pools(nodes: list[Node]) -> int:
     """
     pool_user = get_pool_user()
     types = list(ContainerType.objects.filter(poolable=True, pool_target__gt=0))
+    if not nodes or not types:
+        return 0
+    counts = {
+        (row["node_id"], row["container_type_id"]): row["total"]
+        for row in _matching_pool(nodes)
+        .values("node_id", "container_type_id")
+        .annotate(total=Count("pk"))
+    }
+    uncertain = set(
+        NodeReservation.objects.filter(node__in=nodes, operation="pool").values_list(
+            "node_id", "plan_id"
+        )
+    )
     provisioned = 0
-
     for node in nodes:
         for ct in types:
-            deficit = int(ct.pool_target) - warm_count(node, ct)
+            key = (node.pk, ct.pk)
+            if key in uncertain:
+                continue
+            deficit = int(ct.pool_target) - counts.get(key, 0)
             for _ in range(max(deficit, 0)):
-                free_v, free_m = node.get_free_resources()
-                if free_v < int(ct.vcpus) or free_m < int(ct.memory_mb):
-                    break  # node is full for this type; stop topping it up
                 try:
                     provision_container(node, ct, user=pool_user, is_pool=True)
                     provisioned += 1
-                except Exception:
-                    # Node/service trouble; give up on this type and retry next pass.
+                except NoNodeAvailable:
+                    break
+                except Exception as exc:
+                    logging.getLogger(__name__).warning(
+                        "Pool provisioning paused on node %s for plan %s (%s)",
+                        node.pk,
+                        ct.pk,
+                        type(exc).__name__,
+                    )
                     break
     return provisioned
 
@@ -158,60 +219,35 @@ def trim_pools(nodes: list[Node]) -> int:
     Destroy surplus warm VMs: anything beyond ``pool_target`` per type, and every
     warm VM of a now non-poolable type. Returns how many were destroyed.
     """
-    allowed_by_type = {
-        ct.pk: (int(ct.pool_target) if ct.poolable else 0)
-        for ct in ContainerType.objects.all()
-    }
+    types = ContainerType.objects.filter(poolable=True).in_bulk()
     trimmed = 0
 
-    for node in nodes:
-        warm = list(
-            Container.objects.filter(is_pool=True, node=node).order_by("-created_at")
+    warm = (
+        Container.objects.filter(
+            is_pool=True, node__in=nodes, delete_requested_at__isnull=True
         )
-        by_type: dict[int | None, list[Container]] = {}
-        for c in warm:
-            by_type.setdefault(c.container_type_id, []).append(c)
+        .select_related("node")
+        .order_by("-created_at")
+    )
+    groups: dict[tuple[int, int], list[Container]] = {}
+    for c in warm:
+        plan = types.get(c.container_type_id)
+        if plan is None or any(
+            getattr(c, k) != v for k, v in _matching_size(plan).items()
+        ):
+            trimmed += int(_destroy_warm(c))
+        else:
+            groups.setdefault((c.node_id, plan.pk), []).append(c)
 
-        for ct_id, rows in by_type.items():
-            allowed = allowed_by_type.get(ct_id, 0) if ct_id is not None else 0
-            surplus = rows[: max(len(rows) - allowed, 0)]
-            for c in surplus:
-                if _destroy_warm(c):
-                    trimmed += 1
+    for (_, ct_id), rows in groups.items():
+        # Prefer retiring failed surplus over a healthy, claimable VM.
+        rows.sort(key=lambda c: (c.status == "running", c.status != "error"))
+        allowed = types[ct_id].pool_target
+        for c in rows[: max(len(rows) - allowed, 0)]:
+            trimmed += int(_destroy_warm(c))
     return trimmed
 
 
 def _destroy_warm(c: Container) -> bool:
-    """Best-effort delete of a surplus warm VM on its node, then drop the row.
-
-    Re-asserts under a row lock that the VM is STILL an unclaimed pool VM. Between
-    ``trim_pools``' unlocked snapshot and here, ``claim_warm_container`` may have
-    handed this exact row to a real user (``is_pool=False``) — destroying it then
-    would wipe a live user's VM and disk. If the row was claimed (or a claim holds
-    the lock), we skip it and let that VM live.
-    """
-    try:
-        with transaction.atomic():
-            locked = (
-                Container.objects.select_for_update(skip_locked=True)
-                .filter(pk=c.pk, is_pool=True)
-                .first()
-            )
-            if locked is None:
-                # Claimed since the snapshot, locked by an in-flight claim, or already
-                # gone — never destroy it.
-                return False
-            node = locked.node
-            container_id = locked.container_id
-            locked.delete()
-    except Exception:
-        return False
-
-    # Row is safely removed under the lock; now tear the VM down on its node. Do this
-    # AFTER commit so a slow HTTP call never holds the DB row lock open. A failure
-    # here only leaks the node VM, which the reconciler/cleanup handles later.
-    try:
-        VMServiceClient(node).delete_vm(container_id)
-    except Exception:
-        pass
-    return True
+    """Recheck pool ownership under the same lock used to claim the VM."""
+    return c.is_pool and lifecycle.destroy(c, VMServiceClient(c.node))

@@ -1,140 +1,18 @@
+import asyncio
 import os
-import sys
-import time
+import threading
 import types
-import pathlib
 from contextlib import contextmanager
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-_THIS_DIR = pathlib.Path(__file__).resolve().parent
-_PKG_ROOT = _THIS_DIR.parent  # vm_service/
-sys.path.insert(0, str(_PKG_ROOT))
-
-import settings  # noqa: E402
-import models  # noqa: E402
-from routes import vms  # noqa: E402
 import main  # noqa: E402
-
-
-# ----------------------
-# Test Utilities / Fakes
-# ----------------------
-class InMemoryStore:
-    def __init__(self):
-        self._data: dict[str, models.VMRecord] = {}
-
-    def put(self, vm: models.VMRecord) -> None:
-        vm.updated_at = time.time()
-        self._data[vm.id] = vm
-
-    def get(self, vm_id: str) -> models.VMRecord:
-        if vm_id not in self._data:
-            raise KeyError(vm_id)
-        return self._data[vm_id]
-
-    def all(self) -> dict[str, models.VMRecord]:
-        return dict(self._data)
-
-    def set_status(
-        self,
-        vm: models.VMRecord,
-        status: models.VMState,
-        error_reason: str | None = None,
-    ):
-        vm.state = status
-        vm.error_reason = error_reason
-        self.put(vm)
-
-
-class FakeRunner:
-    def __init__(self, store: InMemoryStore, node_name: str, base_dir: str):
-        self.store = store
-        self.node_name = node_name
-        self._base_dir = base_dir
-
-    def workdir(self, vm_id: str) -> str:
-        wd = os.path.join(self._base_dir, "vms", vm_id)
-        os.makedirs(wd, exist_ok=True)
-        return wd
-
-    def start(self, vm: models.VMRecord) -> None:
-        vm.ssh_port = 2222
-        vm.ssh_user = "root"
-        # minimal proc structure for endpoints like tail_console
-        vm.proc = models.VMProc(
-            workdir=vm.workdir,
-            overlay=os.path.join(vm.workdir, "disk.qcow2"),
-            seed_iso=os.path.join(vm.workdir, "seed.iso"),
-            port_ssh=vm.ssh_port,
-            proc=None,
-            console_log=os.path.join(vm.workdir, "console.log"),
-            pidfile=os.path.join(vm.workdir, "qemu.pid"),
-        )
-        self.store.set_status(vm, models.VMState.running)
-
-    def stop(
-        self,
-        vm: models.VMRecord,
-        cleanup_disks: bool = False,
-        clear_port: bool = True,
-    ) -> None:
-        if clear_port:
-            vm.ssh_port = None
-        self.store.set_status(vm, models.VMState.stopped)
-
-
-class FakeTimer:
-    def __init__(self, interval: float, func, *args, **kwargs):
-        self.func = func
-        self.args = args
-        self.kwargs = kwargs
-
-    def start(self):
-        # Run immediately for deterministic tests
-        self.func(*self.args, **self.kwargs)
-
-
-class FakeChannel:
-    def __init__(self):
-        self._timeout = None
-
-    def settimeout(self, t):
-        self._timeout = t
-
-    def recv_exit_status(self) -> int:
-        return 0
-
-
-class FakeFile:
-    def __init__(self, data: bytes):
-        self._data = data
-        self.channel = FakeChannel()
-
-    def read(self) -> bytes:
-        return self._data
-
-
-class FakeSSHClient:
-    def __init__(self, stdout_data: bytes = b"", stderr_data: bytes = b""):
-        self._stdout = stdout_data
-        self._stderr = stderr_data
-
-    def exec_command(self, command: str):
-        return None, FakeFile(self._stdout), FakeFile(self._stderr)
-
-    # For TTY usage we won't use invoke_shell here (mocked elsewhere),
-    # but define it for safety.
-    def invoke_shell(self, width=120, height=32):
-        return types.SimpleNamespace(
-            closed=False,
-            recv=lambda n: b"",
-            send=lambda data: None,
-            settimeout=lambda t: None,
-            close=lambda: None,
-        )
+import models  # noqa: E402
+import settings
+from routes import vms  # noqa: E402
 
 
 def _fake_borrow(cli=None, sftp=None):
@@ -147,80 +25,11 @@ def _fake_borrow(cli=None, sftp=None):
     return _cm
 
 
-class FakeTTYBridge:
-    def __init__(self, ws, vm, loop=None):
-        self.ws = ws
-        self.vm = vm
-        self.loop = loop
-        self.started = False
-        self.closed = False
-
-    def start(self):
-        # Do nothing; we won't spawn any background thread
-        self.started = True
-
-    async def send(self, text: str):
-        # Echo back to the websocket
-        await self.ws.send_text(f"REMOTE:{text}")
-
-    def close(self):
-        self.closed = True
-
-
-# ----------------------
-# Pytest Fixtures
-# ----------------------
-@pytest.fixture(autouse=True)
-def patch_auth_token(monkeypatch):
-    # Force a known token for tests
-    monkeypatch.setattr(settings, "AUTH_TOKEN", "testtoken", raising=False)
-
-
-@pytest.fixture
-def auth_header():
-    return {"Authorization": "Bearer testtoken"}
-
-
-@pytest.fixture
-def store_and_runner(tmp_path, monkeypatch):
-    # Replace the global stores/runners in modules
-    base_dir = tmp_path / "vm_data"
-    os.makedirs(base_dir, exist_ok=True)
-
-    test_store = InMemoryStore()
-    test_runner = FakeRunner(test_store, "test-node", str(base_dir))
-
-    # Patch settings VM_BASE_DIR so endpoints that read files work under tmpdir
-    monkeypatch.setattr(settings, "VM_BASE_DIR", str(base_dir), raising=False)
-
-    # Patch in modules
-    monkeypatch.setattr(vms, "store", test_store, raising=False)
-    monkeypatch.setattr(vms, "runner", test_runner, raising=False)
-    monkeypatch.setattr(main, "store", test_store, raising=False)
-    monkeypatch.setattr(main, "runner", test_runner, raising=False)
-
-    # Patch Timer in vms for deterministic reboot
-    import threading
-
-    monkeypatch.setattr(threading, "Timer", FakeTimer, raising=True)
-
-    return test_store, test_runner, str(base_dir)
-
-
-@pytest.fixture
-def client(store_and_runner, monkeypatch):
-    # Patch TTYBridge so WS endpoint is deterministic
-    monkeypatch.setattr(main, "TTYBridge", FakeTTYBridge, raising=False)
-    return TestClient(main.app)
-
-
-# ----------------------
-# Tests
-# ----------------------
 def test_health_ok(client: TestClient):
     r = client.get("/health")
     assert r.status_code == 200
-    assert r.json() == {"ok": "True"}
+    assert r.json()["ok"] == "True"
+    assert r.json()["accelerator"] in {"tcg", "hvf", "kvm"}
 
 
 def test_auth_required_for_vms_endpoints(client: TestClient):
@@ -258,6 +67,8 @@ def test_create_get_list_delete_vm_flow(
     assert r.status_code == 200
     lst = r.json()
     assert any(x["id"] == vm_id for x in lst)
+    r = client.get(f"/vms/list/{vm_id},missing,{vm_id}", headers=auth_header)
+    assert [x["id"] for x in r.json()] == [vm_id, vm_id]
 
     # List VMs
     r = client.get("/vms/", headers=auth_header)
@@ -270,6 +81,51 @@ def test_create_get_list_delete_vm_flow(
     deleted = r.json()
     assert deleted["id"] == vm_id
     assert deleted["state"] in {"stopped", "running", "provisioning"}
+
+
+async def test_start_waits_for_cleanup_only_on_same_vm(
+    auth_header, store_and_runner, monkeypatch
+):
+    store, fake, _ = store_and_runner
+    runner = vms.Runner(store, "test-node")
+    monkeypatch.setattr(vms, "runner", runner)
+    monkeypatch.setattr(runner, "start", fake.start)
+    cleaning = threading.Event()
+    release = threading.Event()
+
+    def hold_cleanup(vm_id):
+        # The SSH listener has closed already, so a poll can report stopped.
+        store.set_status(store.get(vm_id), models.VMState.stopped)
+        cleaning.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(runner, "_drop_ssh_state", hold_cleanup)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=main.app),
+        base_url="http://test",
+        headers=auth_header,
+    ) as api:
+        spec = {"vcpus": 1, "mem_mib": 512, "disk_gib": 5}
+        for name in ("first", "other"):
+            await api.post(f"/vms/{name}/ensure", json=spec)
+        url = "/vms/first/actions"
+        await api.post(url, json={"action": "start"})
+        stop = asyncio.create_task(api.post(url, json={"action": "stop"}))
+        try:
+            assert await asyncio.to_thread(cleaning.wait, 2)
+            start = asyncio.create_task(api.post(url, json={"action": "start"}))
+            other = await asyncio.wait_for(
+                api.post("/vms/other/actions", json={"action": "start"}), 2
+            )
+            completed_early = stop.done() or start.done()
+        finally:
+            release.set()
+        stopped, started = await asyncio.gather(stop, start)
+        assert not completed_early
+        assert other.json()["state"] in {"provisioning", "running"}
+        assert stopped.json()["state"] == "stopped"
+        assert started.json()["state"] == "running"
+        assert store.get("first").ssh_port == 2222
 
 
 def test_actions_stop_start_reboot(client: TestClient, auth_header, store_and_runner):
@@ -293,12 +149,12 @@ def test_actions_stop_start_reboot(client: TestClient, auth_header, store_and_ru
     assert r.status_code == 200
     assert r.json()["state"] in {"provisioning", "running"}
 
-    # Reboot -> provisioning immediately
+    # A synchronous fake can finish booting before the response is built.
     r = client.post(
         f"/vms/{vm_id}/actions", headers=auth_header, json={"action": "reboot"}
     )
     assert r.status_code == 200
-    assert r.json()["state"] == "provisioning"
+    assert r.json()["state"] == "running"
 
 
 def test_ensure_vm_recreates_missing_record(
@@ -415,7 +271,7 @@ def test_upload_files_and_dirs_endpoints(
     assert r.json()["ok"] is True
 
 
-def test_search_in_vm(client: TestClient, auth_header, monkeypatch):
+def test_search_in_vm(client: TestClient, auth_header, monkeypatch, fake_ssh_factory):
     # Create VM
     r = client.post(
         "/vms/", headers=auth_header, json={"vcpus": 1, "mem_mib": 256, "disk_gib": 5}
@@ -423,7 +279,7 @@ def test_search_in_vm(client: TestClient, auth_header, monkeypatch):
     vm_id = r.json()["id"]
 
     # Mock SSH for search (the route borrows a pooled connection)
-    cli = FakeSSHClient(
+    cli = fake_ssh_factory(
         stdout_data=b"/app/a.txt:1:hello\n/app/b.txt:2:world\n",
         stderr_data=b"",
     )
@@ -455,14 +311,14 @@ def test_search_in_vm(client: TestClient, auth_header, monkeypatch):
     assert total == 1
 
 
-def test_execute_sh(client: TestClient, auth_header, monkeypatch):
+def test_execute_sh(client: TestClient, auth_header, monkeypatch, fake_ssh_factory):
     r = client.post(
         "/vms/", headers=auth_header, json={"vcpus": 1, "mem_mib": 256, "disk_gib": 5}
     )
     vm_id = r.json()["id"]
 
     # Mock SSH for execute_sh (the route borrows a pooled connection)
-    cli = FakeSSHClient(stdout_data=b"ok\n", stderr_data=b"")
+    cli = fake_ssh_factory(stdout_data=b"ok\n", stderr_data=b"")
     monkeypatch.setattr(vms, "borrow", _fake_borrow(cli=cli))
     r = client.post(
         f"/vms/{vm_id}/execute-sh", headers=auth_header, json={"command": "echo ok"}
@@ -476,7 +332,9 @@ def test_execute_sh(client: TestClient, auth_header, monkeypatch):
     assert (reason == "") or ("ok" in reason)
 
 
-def test_listening_ports_endpoint(client: TestClient, auth_header, monkeypatch):
+def test_listening_ports_endpoint(
+    client: TestClient, auth_header, monkeypatch, fake_ssh_factory
+):
     import importlib
 
     # NB: `from implementations import listening_ports` yields the *function*
@@ -500,7 +358,7 @@ def test_listening_ports_endpoint(client: TestClient, auth_header, monkeypatch):
         b'LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=300,fd=18))\n'
         b'LISTEN 0 4096   127.0.0.1:5355 0.0.0.0:* users:(("systemd-resolve",pid=300,fd=10))\n'
     )
-    cli = FakeSSHClient(stdout_data=ss_out)
+    cli = fake_ssh_factory(stdout_data=ss_out)
     monkeypatch.setattr(lp_mod, "borrow", _fake_borrow(cli=cli))
 
     r = client.get(f"/vms/{vm_id}/listening-ports", headers=auth_header)
@@ -612,6 +470,7 @@ def test_proxy_endpoint_and_ssrf_guard(client: TestClient, auth_header, monkeypa
 def test_proxy_request_parses_buffered_response(monkeypatch):
     import base64 as _b64
     from contextlib import contextmanager
+
     import implementations.preview_proxy as pp
 
     response_bytes = (
@@ -834,3 +693,51 @@ def test_duplicate_endpoint_missing_disk(client, auth_header, store_and_runner):
         json={"vcpus": 1, "mem_mib": 256, "disk_gib": 5},
     )
     assert r.status_code == 404
+
+
+def test_delete_reports_failed_cleanup(
+    client, auth_header, store_and_runner, monkeypatch
+):
+    store, runner, _ = store_and_runner
+    spec = {"vcpus": 1, "mem_mib": 512, "disk_gib": 5}
+    client.post("/vms/test/ensure", headers=auth_header, json=spec)
+
+    def failure(vm, cleanup_disks):
+        assert cleanup_disks
+        store.set_status(vm, models.VMState.error, "disk busy")
+
+    monkeypatch.setattr(runner, "stop", failure)
+    assert client.delete("/vms/test", headers=auth_header).status_code == 500
+    assert store.get("test").state == models.VMState.error
+
+
+@pytest.mark.parametrize("failure", ["busy", "full"])
+def test_duplicate_failure_never_leaves_partial_disk(
+    client, store_and_runner, auth_header, monkeypatch, failure
+):
+    from pathlib import Path
+
+    store, runner, base = store_and_runner
+    source = Path(runner.workdir("source"))
+    (source / "disk.qcow2").write_bytes(b"source")
+
+    def no_space(src, dst):
+        Path(dst).write_bytes(b"partial")
+        raise OSError("disk full")
+
+    def busy(directory):
+        raise vms.DiskInUse("busy")
+
+    if failure == "busy":
+        monkeypatch.setattr(vms, "check_disk_idle", busy)
+    else:
+        monkeypatch.setattr(vms.shutil, "copy2", no_space)
+    response = client.post(
+        "/vms/source/duplicate",
+        headers=auth_header,
+        json=dict(vcpus=1, mem_mib=512, disk_gib=5),
+    )
+    assert response.status_code == (409 if failure == "busy" else 500)
+    assert list(source.parent.iterdir()) == [source]
+    assert (source / "disk.qcow2").read_bytes() == b"source"
+    assert not store.all()

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { preferences } from "@/lib/preferences";
 import { useAiChat } from "./useAiChat";
 
 export type { ConnectionState } from "./useAiChat";
@@ -8,29 +9,23 @@ const TITLES_KEY = (containerId: string) => `ai:${containerId}:titles`;
 const readTitles = (containerId: string): Record<number, string> => {
 	if (typeof window === "undefined") return {};
 	try {
-		const raw = window.localStorage.getItem(TITLES_KEY(containerId));
-		return raw ? (JSON.parse(raw) as Record<number, string>) : {};
+		const raw = preferences.getItem(TITLES_KEY(containerId));
+		const parsed = raw ? JSON.parse(raw) : null;
+		if (!parsed || typeof parsed !== "object") return {};
+		const titles: Record<number, string> = {};
+		for (const [key, value] of Object.entries(parsed))
+			if (Number.isSafeInteger(Number(key)) && typeof value === "string")
+				titles[Number(key)] = value;
+		return titles;
 	} catch {
 		return {};
 	}
 };
 
-/**
- * UI glue shared by the full AI studio page and the IDE's slide-over assistant.
- * Wraps {@link useAiChat} with the composer input, autoscroll, send/pick and
- * edit-as-fork handlers both surfaces need, so the only thing that differs
- * between them is the surrounding layout/chrome.
- */
+/** Chat composer, scroll position, conversation titles and edit-as-fork controls. */
 export const useAiChatSession = (containerId: string) => {
 	const chat = useAiChat(containerId);
-	const {
-		messages,
-		connectionState,
-		currentConversation,
-		isSending,
-		sendMessage,
-		forkConversation,
-	} = chat;
+	const { messages, ready, currentConversation, isSending, sendMessage, forkConversation } = chat;
 
 	const [input, setInput] = useState("");
 	// Conversations come from the backend as bare ids; auto-title each one from its
@@ -40,39 +35,53 @@ export const useAiChatSession = (containerId: string) => {
 	);
 
 	useEffect(() => {
-		setConversationTitles(readTitles(containerId));
-	}, [containerId]);
-
-	useEffect(() => {
-		if (typeof currentConversation !== "number") return;
-		if (conversationTitles[currentConversation]) return;
-		const firstUser = messages.find((m) => m.role === "user" && m.content.trim().length > 0);
-		if (firstUser?.role !== "user") return;
-		const title = firstUser.content.trim().replace(/\s+/g, " ").slice(0, 48);
-		setConversationTitles((prev) => {
-			if (prev[currentConversation]) return prev;
-			const next = { ...prev, [currentConversation]: title };
-			try {
-				window.localStorage.setItem(TITLES_KEY(containerId), JSON.stringify(next));
-			} catch {
-				/* ignore */
+		if (!ready || currentConversation === null) return;
+		const first = messages.find((m) => m.role === "user" && m.content.trim());
+		const title =
+			first?.role === "user" ? first.content.trim().replace(/\s+/g, " ").slice(0, 48) : undefined;
+		const live = new Set(chat.conversations);
+		const next = { ...conversationTitles };
+		let changed = next[currentConversation] !== title;
+		if (title) next[currentConversation] = title;
+		else delete next[currentConversation];
+		for (const id of Object.keys(next)) {
+			if (Number(id) !== currentConversation && !live.has(Number(id))) {
+				delete next[Number(id)];
+				changed = true;
 			}
-			return next;
-		});
-	}, [messages, currentConversation, conversationTitles, containerId]);
+		}
+		if (!changed) return;
+		setConversationTitles(next);
+		preferences.setItem(TITLES_KEY(containerId), JSON.stringify(next));
+	}, [chat.conversations, messages, ready, currentConversation, conversationTitles, containerId]);
 	// Bumped after a fork pre-fills the composer, to refocus + caret-to-end.
 	const [composerFocus, setComposerFocus] = useState(0);
 	const scrollerRef = useRef<HTMLDivElement | null>(null);
 
-	// biome-ignore lint/correctness/useExhaustiveDependencies: pin the view to the bottom whenever the conversation grows or a turn starts/ends.
+	const pinned = useRef(true);
 	useEffect(() => {
 		const el = scrollerRef.current;
 		if (!el) return;
+		const onScroll = () => {
+			pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+		};
+		el.addEventListener("scroll", onScroll);
+		return () => el.removeEventListener("scroll", onScroll);
+	}, []);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: reset the scroll target on conversation changes.
+	useEffect(() => {
+		pinned.current = true;
+	}, [currentConversation]);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: follow new text only while the user is at the end.
+	useEffect(() => {
+		const el = scrollerRef.current;
+		if (!el || !pinned.current) return;
 		el.scrollTop = el.scrollHeight;
 	}, [messages, isSending]);
 
 	const handleSend = useCallback(() => {
 		if (sendMessage(input)) {
+			pinned.current = true;
 			setInput("");
 		}
 	}, [input, sendMessage]);
@@ -95,21 +104,26 @@ export const useAiChatSession = (containerId: string) => {
 				if (message.role !== "user") continue;
 				ordinal += 1;
 				if (message.id === messageId) {
+					if (message.interrupted && ready) {
+						setInput(content);
+						setComposerFocus((n) => n + 1);
+						return;
+					}
 					found = true;
 					break;
 				}
 			}
 			if (!found) return;
-			forkConversation({ index: memoryIndex, userOrdinal: ordinal });
+			if (!forkConversation({ index: memoryIndex, userOrdinal: ordinal })) return;
 			setInput(content);
 			setComposerFocus((n) => n + 1);
 		},
-		[messages, forkConversation],
+		[messages, forkConversation, ready],
 	);
 
 	const canSend = useMemo(
-		() => connectionState === "connected" && input.trim().length > 0 && !isSending,
-		[connectionState, input, isSending],
+		() => ready && input.trim().length > 0 && !isSending,
+		[ready, input, isSending],
 	);
 
 	const lastMessage = messages[messages.length - 1];

@@ -8,7 +8,8 @@ truncation so a huge output doesn't blow up the context window.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Generator
+from ..events import Event
 
 MAX_OUTPUT_LINES = 2000
 MAX_OUTPUT_BYTES = 50_000
@@ -50,7 +51,7 @@ class ToolContext:
     session: Any
     # Generator: ``yield``s the subagent's events and ``return``s its final report.
     # The ``task`` tool consumes it with ``yield from``.
-    spawn_subagent: Callable[[str, str], Iterator[Any]]
+    spawn_subagent: Callable[[str, str], Generator[Event, None, str]]
 
 
 class Tool:
@@ -61,7 +62,7 @@ class Tool:
 
     def execute(
         self, args: dict, ctx: ToolContext
-    ) -> str:  # pragma: no cover - interface
+    ) -> str | Generator[Event, None, str]:  # pragma: no cover - interface
         raise NotImplementedError
 
     @property

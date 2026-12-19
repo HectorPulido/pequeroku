@@ -43,6 +43,8 @@ export VITE_USE_MOCKS=true        # run against in-memory mocks instead of the r
 | `pnpm run preview` | Static preview | Serves the compiled `dist/` bundle. |
 | `pnpm run build:tests` | Compile tests | Emits JS into `build-tests/` from `tsconfig.tests.json`. |
 | `pnpm run test` | Compile + run tests | Calls `build:tests` then executes `node scripts/run-tests.mjs`; automatically sets `VITE_USE_MOCKS=true`. |
+| `pnpm test:e2e` | Browser checks | Runs the mocked chat and console layout tests in a local Chromium browser. |
+| `pnpm test:production` | Release smoke test | Builds into a temporary directory with the Docker prefix. Playwright substitutes HTTP and WebSocket peers and checks the real clients. Set `E2E_BROWSER` to override browser discovery. |
 | `pnpm run biome:check` | Biome lint/format (dry run) | Generates the same diagnostics as CI. |
 | `pnpm run biome:lint` | Lint only | Biome lint rules without formatting changes. |
 | `pnpm run biome:format` | Format in-place | Applies Biome formatting. |
@@ -84,10 +86,11 @@ export VITE_USE_MOCKS=true        # run against in-memory mocks instead of the r
 2. `App.tsx` registers routes, listens for `auth:unauthorized` window events and renders two global surfaces:
    - `LoaderOverlay` reacting to `loaderStore` events.
    - `AlertStack` reacting to `alertStore` events.
-3. Routes map to pages in `src/pages`:
+3. Protected pages load on demand. A failed page import offers a manual reload.
    - `/login` → `Login` page.
    - `/` → `Dashboard` (protected).
-   - `/ide` → `IDE` workspace (protected); expects `containerId` query param.
+   - `/ide`, `/ai` and `/browser` open the editor, AI studio and preview for the VM identified by `containerId`.
+   - `/keys` manages API keys and MCP setup.
 
 ### Route Protection
 
@@ -126,7 +129,7 @@ export VITE_USE_MOCKS=true        # run against in-memory mocks instead of the r
 
 ### Signatures & Polling
 
-`Dashboard.tsx` uses `signatureFrom` to generate JSON signatures of container lists and avoid overwriting UI state when the payload hasn’t changed (useful during polling).
+`useDashboardData` uses `signatureFrom` to generate JSON signatures of container lists and avoid overwriting UI state when the payload hasn’t changed (useful during polling).
 
 
 ## 8. HTTP Client & Services
@@ -161,14 +164,14 @@ const containers = await api<Container[]>("/containers/", { method: "GET", noLoa
   - CRUD over containers, rename, duplicate, and power control.
   - Uses `AbortController` for cancellation and supports `suppressLoader`.
 - **`services/ide/actions.ts`**
-  - Uploads files, downloads archives, polls template previews (with exponential backoff), fetches run configurations via WebSocket (`FileSystemWebService`).
+  - Uploads files, downloads archives, checks preview readiness with cancellable retries, fetches run configurations via WebSocket (`FileSystemWebService`).
   - Caches per-container `makeApi` instances for repeated calls.
 - **`services/ide/FileSystemWebService.ts`**
   - Manages a dedicated WebSocket to `/ws/fs/:containerPk/`.
   - Maintains `pending` map keyed by `req_id` to resolve call promises.
   - Tracks remote file revisions (`revs`) and injects `prev_rev` into write actions.
   - Broadcasts file system events (create, update, delete) to listeners so the file tree stays in sync.
-  - Handles reconnection with exponential backoff and fails pending promises when the socket closes.
+  - Shares `SocketConnection` with the terminal. Retries transient closes up to five times. Access denials stop retries. Use Reload in the file toolbar to reconnect manually. Sent requests fail on disconnect and writes are never replayed automatically.
 - **`services/ide/TerminalWebService.ts`**
   - Wraps a WebSocket to `/ws/containers/:id/`.
   - Configures binary mode for raw terminal IO.
@@ -180,7 +183,7 @@ const containers = await api<Container[]>("/containers/", { method: "GET", noLoa
 
 ### Dashboard (`src/pages/Dashboard.tsx`)
 
-- Fetches user info and containers on mount; polls containers every 5 seconds.
+- Loads user information and containers on mount. Checks for changes every five seconds while visible, skipping a poll if a previous request is still in flight.
 - Stores ToS warning state in `sessionStorage` per non-superuser session.
 - Exposes actions: create, delete, rename, duplicate, power on/off containers.
 - Handles abortable fetches to avoid race conditions when navigating away.
@@ -196,24 +199,28 @@ Core workspace combining multiple subsystems:
   - Remembers expanded state and last opened file per container (`localStorage` keys `ide:{id}:...`).
   - Provides search functionality (`FileSystemWebService.search`) with glob include/exclude support.
 - **Editor (`useEditor`)**
-  - Wraps Monaco editor through `Editor` component.
-  - Tracks open tabs, debounce-saves with `saveActiveFile`, and handles external updates (e.g. git checkout) by updating tab content when revisions change.
+  - Loads Monaco and its workers from the installed package. Deploy the entire build including the `monaco` directory.
+  - Uses `EditorSession` to keep drafts and saved text per tab. Save is explicit. Run saves the active tab and reads configuration before sending the command. Copy unsaved edits before reopening a conflicted file. External tools that bypass revision tracking can still modify files.
   - Determines language via `detectLanguageFromPath`.
 - **Terminals (`useTerminals`)**
   - Manages multiple Xterm instances backed by `TerminalWebService`. Supports session discovery and clearing.
 - **Auxiliary Panels**
   - `UploadModal`: uses `uploadFile` (FormData) for dragging files.
   - `TemplatesModal`: loads remote templates, applies them through `applyTemplate`.
-  - `GithubModal`: constructs shell commands (via `buildCloneCommand`) for repo cloning; postpones polling with `ACTION_DELAYS.cloneRepoWaitMs`.
-  - `AiAssistantPanel`: reserved UI panel for AI assistance (integrates with mocks today).
+  - `GithubModal` sends the clone command to the terminal. Cleaning the destination is opt-in. Check the terminal for completion. The delayed directory refresh is best effort.
+  - The AI button opens AI Studio for the same VM.
 - **Preview Polling**
-  - `pollPreview` hits `/api/containers/:id/curl/:port/:path` repeatedly until a non-empty HTML payload is returned.
+  - `pollPreview` checks the preview launch endpoint with HEAD. Changing the port cancels the previous poll.
 - **Responsive Behaviour**
   - `useIsMobile` toggles sidebars and console panels depending on screen width; state persisted across reloads.
 - **Theme Integration**
   - Editor reacts to `themeManager` updates to switch Monaco theme between light/dark.
 
 If the `containerId` query param is missing or invalid, `MissingContainer` renders guidance.
+
+### AI Studio (`src/pages/AiStudio.tsx`)
+
+The composer waits for the server's `connected` event. `useAiChat` owns the socket and serializes turns and conversation actions. `ChatTimeline` reconstructs messages and tool activity, publishing changed rows at most once per animation frame during streaming. Stop sends `cancel`. An already dispatched operation may still complete. Reconnecting loads the stored history from the VM. Copy any unconfirmed text first.
 
 ### Login (`src/pages/Login.tsx`)
 

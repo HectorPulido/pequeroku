@@ -14,9 +14,9 @@ def vm_accessible(user, vm_pk):
 
     if not user.is_authenticated or not user.is_active:
         return False
-    containers = Container.objects.exclude(is_pool=True)
+    containers = Container.workspaces()
     if not user.is_superuser:
-        containers = Container.visible_containers_for(user).exclude(is_pool=True)
+        containers = Container.visible_containers_for(user)
     return containers.filter(pk=vm_pk).exists()
 
 

@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable
-from typing import cast
+from typing import ClassVar, cast
 from django.db.models import Q
-from django.db import models
+from django.db import models, transaction
 from django.utils.text import slugify
 from django.utils import timezone
 from django.apps import apps
@@ -17,6 +17,9 @@ logger = logging.getLogger(__name__)
 
 
 class Node(models.Model):
+    objects: ClassVar[models.Manager]
+    reservations: models.Manager
+
     name = models.CharField(
         max_length=128,
     )
@@ -39,6 +42,12 @@ class Node(models.Model):
         default=1024, help_text="Total host memory in MB"
     )
 
+    capacity_disk_gib = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        help_text="Optional total provisioned disk budget, including stopped VMs (GiB)",
+    )
+
     healthy = models.BooleanField(
         default=False, help_text="Did the node respond correctly?"
     )
@@ -46,50 +55,63 @@ class Node(models.Model):
         null=True, blank=True, help_text="Last heartbeat received"
     )
 
+    def usage(self):
+        from .usage import usage_by_node
+
+        return usage_by_node([self])[self.pk]
+
     def get_node_score(self) -> float:
-        """
-        Score a feasible node; higher is better.
-        """
-        running = self.get_running_containers()
-        free_v, free_m = self.get_free_resources()
-        return 2.0 * float(free_m) + 1.0 * float(free_v) - 0.5 * float(running)
+        return self.usage().score()
 
     def get_running_containers(self) -> int:
         return int(Container.objects.filter(node=self, desired_state="running").count())
 
     def get_free_resources(self) -> tuple[int, int]:
-        used_vcpus, used_vram = self.get_used_resources()
-
-        free_v = max(int(self.capacity_vcpus) - used_vcpus, 0)
-        free_m = max(int(self.capacity_mem_mb) - used_vram, 0)
-
-        return free_v, free_m
+        return self.usage().free()
 
     def get_used_resources(self) -> tuple[int, int]:
-        vcpus = 0
-        vram = 0
-
-        containers = Container.objects.filter(node=self, desired_state="running").all()
-
-        for container in containers:
-            vcpus += int(container.vcpus)
-            vram += int(container.memory_mb)
-
-        return vcpus, vram
+        usage = self.usage()
+        return usage.vcpus, usage.memory_mb
 
     @staticmethod
     def get_node_by_name(name: str) -> "Node|None":
         return Node.objects.filter(name=name).last()
 
-    @staticmethod
-    def get_random_node() -> "Node|None":
-        return Node.objects.order_by("?").last()
-
     def __str__(self):
         return f"Node {self.name}"
 
 
+class NodeReservation(models.Model):
+    """Capacity held while the remote node creates a new disk/VM."""
+
+    objects: ClassVar[models.Manager]
+
+    node = models.ForeignKey(
+        Node, on_delete=models.CASCADE, related_name="reservations"
+    )
+    vcpus = models.PositiveIntegerField()
+    memory_mb = models.PositiveIntegerField()
+    disk_gib = models.PositiveIntegerField()
+    expires_at = models.DateTimeField(db_index=True)
+    # A nonempty operation marks an outbound request, identified by the lease PK.
+    # Retain ambiguous outcomes for inspection even after capacity expires.
+    operation = models.CharField(max_length=16, null=True, editable=False)
+    started_at = models.DateTimeField(null=True, editable=False)
+    requested_by_id = models.BigIntegerField(null=True, editable=False)
+    plan_id = models.BigIntegerField(null=True, editable=False)
+    remote_id = models.CharField(max_length=64, null=True, editable=False)
+
+
+def _reconcile_quota(ids):
+    from django.core.management import call_command
+
+    call_command("reconcile_containers", container_ids=",".join(map(str, ids)))
+
+
 class ResourceQuota(models.Model):
+    objects: ClassVar[models.Manager]
+    user_id: int
+
     user = models.OneToOneField(
         User,
         on_delete=models.CASCADE,
@@ -107,33 +129,24 @@ class ResourceQuota(models.Model):
     )
     active = models.BooleanField(default=True)
 
+    @transaction.atomic
     def save(self, *args, **kwargs):
-        is_new = self.pk is None
-
-        if not self.active:
-            from django.core.management import call_command
-
-            queryset = Container.objects.filter(user=self.user)
-            queryset.update(desired_state="stopped")
-
-            ids = ",".join([str(pk) for pk in queryset.values_list("pk", flat=True)])
-            call_command("reconcile_containers", container_ids=ids)
-
+        is_new = self._state.adding
         super().save(*args, **kwargs)
-
-        # On first creation, auto-assign all non-private container types
         if is_new:
-            try:
-                public_type_ids = list(
-                    ContainerType.objects.filter(private=False).values_list(
-                        "pk", flat=True
-                    )
-                )
-                if public_type_ids:
-                    self.allowed_types.set(public_type_ids)
-            except Exception:
-                # Ignore errors to avoid blocking quota creation in edge cases
-                pass
+            self.allowed_types.set(ContainerType.objects.filter(private=False))
+        fields = kwargs.get("update_fields")
+        if self.active or (fields is not None and "active" not in fields):
+            return
+        containers = Container.objects.filter(
+            user_id=self.user_id, desired_state="running"
+        )
+        ids = list(containers.values_list("pk", flat=True))
+        if ids:
+            Container.objects.filter(pk__in=ids, user_id=self.user_id).update(
+                desired_state="stopped"
+            )
+            transaction.on_commit(lambda: _reconcile_quota(ids), robust=True)
 
     def calculate_used_credits(self, user: User) -> int:
         used = 0
@@ -212,6 +225,8 @@ class ResourceQuota(models.Model):
 
 
 class FileTemplate(models.Model):
+    objects: ClassVar[models.Manager]
+
     name = models.CharField(max_length=100, unique=True)
     slug = models.SlugField(max_length=120, unique=True, blank=True)
     description = models.TextField(blank=True)
@@ -234,6 +249,8 @@ class FileTemplate(models.Model):
 
 
 class FileTemplateItem(models.Model):
+    objects: ClassVar[models.Manager]
+
     template = models.ForeignKey(
         FileTemplate, on_delete=models.CASCADE, related_name="items"
     )
@@ -251,6 +268,8 @@ class FileTemplateItem(models.Model):
 
 
 class ContainerType(models.Model):
+    objects: ClassVar[models.Manager]
+
     container_type_name = models.CharField(max_length=512)
     memory_mb = models.PositiveIntegerField(default=256, help_text="Memory in MB")
     vcpus = models.PositiveIntegerField(default=2, help_text="vCPUs")
@@ -278,6 +297,11 @@ class ContainerType(models.Model):
 
 
 class Container(models.Model):
+    objects: ClassVar[models.Manager]
+    container_type_id: int | None
+    node_id: int
+    user_id: int
+
     class Status(models.TextChoices):
         CREATED = "created", "created"
         PROVISIONING = "provisioning", "provisioning"
@@ -304,7 +328,8 @@ class Container(models.Model):
     node = models.ForeignKey(
         Node, on_delete=models.CASCADE, related_name="container_node"
     )
-    name = models.CharField(max_length=128, default="")
+    NAME_LIMIT = 128
+    name = models.CharField(max_length=NAME_LIMIT, default="")
     container_id = models.CharField(max_length=64, unique=True)
     container_type = models.ForeignKey(
         "ContainerType",
@@ -314,6 +339,10 @@ class Container(models.Model):
         blank=True,
         help_text="Selected container type; may be null for legacy containers",
     )
+    # Short lease for node mutations. Never hold a database lock over HTTP.
+    control_until = models.DateTimeField(null=True, editable=False)
+    delete_requested_at = models.DateTimeField(null=True, db_index=True, editable=False)
+    delete_attempts = models.PositiveIntegerField(null=True, editable=False)
     first_start = models.BooleanField(default=True)
     is_pool = models.BooleanField(
         default=False,
@@ -358,8 +387,9 @@ class Container(models.Model):
         if not self.name:
             self.name = get_random_name()
 
-        # If a container type is set, ensure the resource fields reflect it
-        if getattr(self, "container_type_id", None):
+        # Snapshot the plan only on creation. A later edit cannot resize a VM.
+        use_plan = kwargs.pop("use_plan", True)
+        if self._state.adding and use_plan and self.container_type_id:
             ct = self.container_type
             if ct:
                 self.memory_mb = int(ct.memory_mb)
@@ -372,6 +402,19 @@ class Container(models.Model):
         return f"{self.user.username} - {self.name}"
 
     @staticmethod
+    def unexpired(now):
+        return Q(expires_at__isnull=True) | Q(expires_at__gt=now)
+
+    @classmethod
+    def workspaces(cls):
+        """Rows available to users, including staff, across HTTP and WebSockets."""
+        return cls.objects.filter(
+            cls.unexpired(timezone.now()),
+            is_pool=False,
+            delete_requested_at__isnull=True,
+        )
+
+    @staticmethod
     def visible_containers_for(user: User):
         """Containers this user may see and use: the ones they own plus the
         ones shared with them as a collaborator (``allowed_users``).
@@ -381,7 +424,8 @@ class Container(models.Model):
         container here does not grant ownership.
         """
         return (
-            Container.objects.filter(Q(user=user) | Q(allowed_users=user))
+            Container.workspaces()
+            .filter(Q(user=user) | Q(allowed_users=user))
             .distinct()
             .select_related("user")
         )

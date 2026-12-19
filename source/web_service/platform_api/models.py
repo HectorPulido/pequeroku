@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import secrets
 import uuid
+from typing import ClassVar
 
 from django.contrib.auth.models import User
 from django.db import models
@@ -36,6 +37,7 @@ class APIKey(models.Model):
     SCOPE_CHOICES = (SCOPE_READ, SCOPE_EXEC, SCOPE_ADMIN)
     _SCOPE_ORDER = {SCOPE_READ: 0, SCOPE_EXEC: 1, SCOPE_ADMIN: 2}
 
+    objects: ClassVar[models.Manager]
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="api_keys")
     name = models.CharField(max_length=128, help_text="Human label for the key")
     prefix = models.CharField(
@@ -101,6 +103,8 @@ class Run(models.Model):
     ``desired_state=running`` and a type, so it counts in ``calculate_used_credits``
     while alive and frees on destroy — no separate billing model.
     """
+
+    objects: ClassVar[models.Manager]
 
     class Status(models.TextChoices):
         PENDING = "pending", "pending"

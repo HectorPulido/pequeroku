@@ -6,9 +6,7 @@ store (``convo`` monkeypatched), capturing the WS events it emits. No VM, no DB.
 
 from __future__ import annotations
 
-import types
-
-import pytest
+from unittest.mock import AsyncMock, Mock
 
 import ai_services.ai_consumers as ai_consumers
 from ai_services.ai_consumers import AIConsumer
@@ -22,37 +20,37 @@ def _make(monkeypatch, convs=None, current=1):
         ai_consumers.convo, "list_conversation_ids", lambda c: sorted(convs.keys())
     )
     monkeypatch.setattr(
-        ai_consumers.convo, "read_conversation", lambda c, cid: list(convs.get(cid, []))
+        ai_consumers.convo,
+        "load_snapshot",
+        lambda c, cid: ai_consumers.convo.Snapshot(list(convs.get(cid, [])), "test"),
     )
 
-    def _write(c, cid, msgs):
+    def _write(c, cid, msgs, *, previous):
         convs[cid] = list(msgs)
 
     monkeypatch.setattr(ai_consumers.convo, "write_conversation", _write)
 
-    def _set_current(u, c, cid):
+    async def _set_current(cid):
         state["current"] = cid
 
-    monkeypatch.setattr(ai_consumers.convo, "set_current_id", _set_current)
-    monkeypatch.setattr(
-        ai_consumers.convo, "get_current_id", lambda u, c: state["current"]
-    )
+    async def _vm(fn, *args, **kwargs):
+        return fn(consumer.container_obj, *args, **kwargs)
 
     def _delete(c, cid):
         convs.pop(cid, None)
+        return True
 
     monkeypatch.setattr(ai_consumers.convo, "delete_conversation", _delete)
 
     consumer = AIConsumer()
-    consumer.container_obj = types.SimpleNamespace(container_id="vm-1", node=object())
-    consumer.user = object()
+    consumer.container_obj = Mock(container_id="vm-1")
+    consumer.user = Mock()
+    monkeypatch.setattr(consumer, "_vm", _vm)
+    monkeypatch.setattr(consumer, "_set_current_id", _set_current)
     consumer.conversation_id = current
     sent: list[dict] = []
 
-    async def fake_send_json(data, **kwargs):
-        sent.append(data)
-
-    consumer.send_json = fake_send_json  # type: ignore[assignment]
+    monkeypatch.setattr(consumer, "send_json", AsyncMock(side_effect=sent.append))
     return consumer, sent, convs, state
 
 

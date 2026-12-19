@@ -31,7 +31,9 @@ const Login: React.FC = () => {
 				// stay on login
 			}
 		};
-		probe();
+		queueMicrotask(() => {
+			if (!cancelled) void probe();
+		});
 		return () => {
 			cancelled = true;
 		};
@@ -48,6 +50,7 @@ const Login: React.FC = () => {
 				const api = makeApi("/api");
 				await api("/user/login/", {
 					method: "POST",
+					noAuthRedirect: true,
 					body: JSON.stringify({
 						username: credentials.username,
 						password: credentials.password,

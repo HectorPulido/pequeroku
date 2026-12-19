@@ -33,6 +33,7 @@ class ContainerSerializer(serializers.ModelSerializer):
             "is_owner",
         ]
         read_only_fields = [
+            "desired_state",
             "id",
             "user",
             "created_at",
@@ -44,6 +45,12 @@ class ContainerSerializer(serializers.ModelSerializer):
             "allowed_usernames",
             "is_owner",
         ]
+
+    def update(self, instance, validated_data):
+        if "name" in validated_data:
+            instance.name = validated_data["name"]
+            instance.save(update_fields=["name"])
+        return instance
 
     username = serializers.SerializerMethodField(read_only=True)
     container_type_name = serializers.SerializerMethodField(read_only=True)

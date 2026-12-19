@@ -74,6 +74,11 @@ class FakeVMClient:
         return hits
 
     def execute_sh(self, cid, command, timeout=None):
+        if command.startswith("tmp="):
+            tmp, dest = [v.split("=", 1)[1] for v in command.splitlines()[:2]]
+            assert dest not in self.fs
+            self.fs[dest] = self.fs.pop(tmp)
+            return {"ok": True, "stdout": "saved", "exit_code": 0}
         return {"ok": True, "stdout": f"ran:{command}\n", "stderr": "", "reason": ""}
 
     def start_process(self, cid, command):

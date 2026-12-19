@@ -12,44 +12,28 @@ import {
 	Wrench,
 } from "iconoir-react";
 import type React from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import Button from "@/components/Button";
 import Header from "@/components/Header";
 import Modal from "@/components/Modal";
 import ConfigContainerModal from "@/components/modals/ConfigContainerModal";
 import CreateContainerModal from "@/components/modals/CreateContainerModal";
+import { useDashboardData } from "@/hooks/useDashboardData";
 import { alertStore } from "@/lib/alertStore";
 import { buildAppUrl, resolveAppBase } from "@/lib/appBase";
-import { signatureFrom } from "@/lib/signature";
 import { formatDate, isSmallScreen, statusTone } from "@/pages/Dashboard.helpers";
 import {
 	createContainer,
 	deleteContainer,
 	duplicateContainer,
 	fetchContainerTypes,
-	listContainers,
 	powerOffContainer,
 	powerOnContainer,
 	renameContainer,
 	updateAllowedUsers,
 } from "@/services/containers";
-import { fetchCurrentUser } from "@/services/user";
 import type { Container, ContainerType } from "@/types/container";
-import type { UserInfo } from "@/types/user";
-
-const WARNING_STORAGE_KEY = "pequeroku:dashboard:tos-warning-shown";
-
-const PLATFORM_WARNING = [
-	"📜 Important Notice (Pequeroku)",
-	"1. Pequeroku provides no warranty or official support. Help is community-based and not guaranteed.",
-	"2. Illegal activity or behaviour that compromises the platform is forbidden.",
-	"3. Nothing on Pequeroku is private; VMs are monitored for security.",
-	"4. Administrators may revoke access at any time.",
-	"5. Users are responsible for any misuse of the platform.",
-	"6. Excessive resource usage (mining, spam, attacks) is prohibited and may be terminated without notice.",
-	"7. Using Pequeroku implies acceptance of these terms.",
-].join("\n");
 
 type PendingAction = `${number}:${"start" | "stop" | "delete"}`;
 
@@ -58,8 +42,8 @@ const Dashboard: React.FC = () => {
 	const appBase = useMemo(() => resolveAppBase(), []);
 	const buildUrl = useCallback((path: string) => buildAppUrl(path, appBase), [appBase]);
 
-	const [user, setUser] = useState<UserInfo | null>(null);
-	const [containers, setContainers] = useState<Container[]>([]);
+	const { user, containers, hasLoadedContainers, refreshUser, refreshContainers } =
+		useDashboardData();
 	const [isCreateModalOpen, setCreateModalOpen] = useState(false);
 	const [containerTypes, setContainerTypes] = useState<ContainerType[] | null>(null);
 	const [isLoadingTypes, setIsLoadingTypes] = useState(false);
@@ -67,108 +51,12 @@ const Dashboard: React.FC = () => {
 	const [consoleContainer, setConsoleContainer] = useState<Container | null>(null);
 	const [aiContainer, setAiContainer] = useState<Container | null>(null);
 	const [configContainer, setConfigContainer] = useState<Container | null>(null);
-	const [hasLoadedContainers, setHasLoadedContainers] = useState(false);
-
-	const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-	const abortRef = useRef<AbortController | null>(null);
-	const mountedRef = useRef(true);
-	const signatureRef = useRef<string>("");
-
-	useEffect(() => {
-		mountedRef.current = true;
-		return () => {
-			mountedRef.current = false;
-			if (pollRef.current) clearInterval(pollRef.current);
-			if (abortRef.current) abortRef.current.abort();
-		};
-	}, []);
-
-	const refreshUser = useCallback(async () => {
-		try {
-			const info = await fetchCurrentUser();
-			if (!mountedRef.current) return;
-			setUser(info);
-			if (!info.is_superuser) {
-				const storage = typeof window !== "undefined" ? window.sessionStorage : null;
-				if (storage && !storage.getItem(WARNING_STORAGE_KEY)) {
-					alertStore.push({
-						message: PLATFORM_WARNING,
-						variant: "warning",
-						dismissible: true,
-					});
-					storage.setItem(WARNING_STORAGE_KEY, "1");
-				}
-			}
-		} catch (error) {
-			const message = error instanceof Error ? error.message : "Unable to fetch user data";
-			alertStore.push({ message, variant: "error" });
-		}
-	}, []);
-
-	const refreshContainers = useCallback(async ({ lazy }: { lazy: boolean }) => {
-		if (abortRef.current) {
-			abortRef.current.abort();
-		}
-		const controller = new AbortController();
-		abortRef.current = controller;
-
-		try {
-			const data = await listContainers({
-				signal: controller.signal,
-				suppressLoader: lazy,
-			});
-			if (!mountedRef.current) return;
-			const sorted = [...data].sort((a, b) => a.id - b.id);
-			const sig = signatureFrom(
-				sorted.map((item) => ({
-					id: item.id,
-					status: item.status,
-					desired_state: item.desired_state,
-					updated_at: item.created_at,
-					status_label: item.status_label,
-				})),
-			);
-			if (lazy && sig === signatureRef.current) return;
-			signatureRef.current = sig;
-			setContainers(sorted);
-			setHasLoadedContainers(true);
-		} catch (error) {
-			if (lazy) return;
-			const message = error instanceof Error ? error.message : "Unable to fetch containers";
-			alertStore.push({ message, variant: "error" });
-		}
-	}, []);
-
-	useEffect(() => {
-		const bootstrap = async () => {
-			await refreshUser();
-			await refreshContainers({ lazy: false });
-		};
-		bootstrap();
-	}, [refreshUser, refreshContainers]);
-
-	useEffect(() => {
-		if (pollRef.current) {
-			clearInterval(pollRef.current);
-			pollRef.current = null;
-		}
-		pollRef.current = setInterval(() => {
-			refreshContainers({ lazy: true });
-		}, 5_000);
-		return () => {
-			if (pollRef.current) {
-				clearInterval(pollRef.current);
-				pollRef.current = null;
-			}
-		};
-	}, [refreshContainers]);
-
 	const ensureContainerTypes = async () => {
 		if (containerTypes || isLoadingTypes) return;
 		setIsLoadingTypes(true);
 		try {
 			const types = await fetchContainerTypes();
-			if (!mountedRef.current) return;
+
 			setContainerTypes(types);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : "Unable to fetch container types";

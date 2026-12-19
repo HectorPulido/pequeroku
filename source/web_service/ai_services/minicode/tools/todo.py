@@ -6,7 +6,7 @@ The list lives in the session and is re-rendered whenever it is updated.
 
 from __future__ import annotations
 
-from typing import Iterator
+from typing import Generator
 
 from ..events import Event, TodosUpdated
 from .base import Tool, ToolContext
@@ -47,10 +47,14 @@ class TodoWriteTool(Tool):
         "required": ["todos"],
     }
 
-    def execute(self, args: dict, ctx: ToolContext) -> Iterator[Event]:
+    def execute(self, args: dict, ctx: ToolContext) -> Generator[Event, None, str]:
         # Generator: emits the updated list as an event and returns the text
         # summary the model sees (via ``return``, captured by the Agent).
         todos = args.get("todos", []) or []
+        if not isinstance(todos, list) or not all(
+            isinstance(item, dict) for item in todos
+        ):
+            return "Error: todos must be a list of objects."
         ctx.session.todos = todos
         yield TodosUpdated(todos=todos)
         lines = [

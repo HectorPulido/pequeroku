@@ -45,3 +45,51 @@ def test_ide_schema_excludes_v1():
     assert "/api/v1/containers/" not in text
     # sanity: the IDE schema still has its own containers path
     assert "/api/containers/" in text
+
+
+def test_lost_reply_blocks_replay_of_same_key(
+    api, fake_vm, user_with_type, monkeypatch
+):
+    import requests
+    from unittest.mock import Mock
+    from vm_manager.models import NodeReservation
+
+    user, ct = user_with_type
+    client = api(make_key(user))
+    remote = Mock(side_effect=requests.Timeout())
+    monkeypatch.setattr(fake_vm, "create_vm", remote)
+
+    def submit():
+        return client.post(
+            "/api/v1/containers/",
+            {"type": ct.pk},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="lost",
+        )
+
+    assert submit().status_code == 502
+    assert submit().status_code == 409
+    remote.assert_called_once()
+    assert NodeReservation.objects.count() == 1
+
+
+def test_concurrent_idempotency_claims_have_one_winner():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from platform_api import idempotency
+    from platform_api.errors import APIError
+
+    ready = Barrier(2, timeout=5)
+
+    def claim():
+        ready.wait()
+        try:
+            idempotency.claim("test_concurrent_requests")
+            return True
+        except APIError as exc:
+            assert exc.status_code == 409
+            return False
+
+    with ThreadPoolExecutor(2) as workers:
+        claims = [workers.submit(claim) for _ in range(2)]
+        assert sorted(f.result() for f in claims) == [False, True]

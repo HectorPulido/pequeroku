@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from django.db.models import Q
+import requests
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -17,6 +17,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from vm_manager import orchestration
+from vm_manager.observations import refresh_one
 from vm_manager.models import Container, ContainerType
 
 from . import idempotency, vmops
@@ -51,6 +52,30 @@ class PlatformViewSet(viewsets.ViewSet):
     def required_scope(self) -> str:
         return APIKey.SCOPE_READ
 
+    def _resolve_type(self, quota, value) -> ContainerType:
+        if value is None:
+            # Default to the cheapest type the user is allowed to use.
+            ct = quota.allowed_types.order_by("credits_cost").first()
+            if ct is None:
+                raise APIError(
+                    "type_not_allowed", "Your quota has no allowed container types"
+                )
+            return ct
+        # Numeric → exact pk.
+        try:
+            return ContainerType.objects.get(pk=int(value))
+        except (ValueError, TypeError, ContainerType.DoesNotExist):
+            pass
+        # By name: prefer one the user is allowed to use, since names can collide
+        # with seeded/other types. Fall back to a global match (the allowed/credit
+        # checks downstream still gate it).
+        ct = quota.allowed_types.filter(container_type_name=str(value)).first()
+        if ct is None:
+            ct = ContainerType.objects.filter(container_type_name=str(value)).first()
+        if ct is None:
+            raise APIError("invalid_request", f"Unknown container type '{value}'")
+        return ct
+
 
 class ContainerViewSet(PlatformViewSet):
     """``/api/v1/containers`` — create, inspect, drive and destroy containers."""
@@ -74,8 +99,8 @@ class ContainerViewSet(PlatformViewSet):
         """Containers this key's user owns. Used for owner-only operations
         (create/destroy) — collaborators must not reach those."""
         return (
-            Container.objects.filter(user=self.request.user)
-            .exclude(is_pool=True)
+            Container.workspaces()
+            .filter(user=self.request.user)
             .select_related("node", "container_type")
         )
 
@@ -83,10 +108,7 @@ class ContainerViewSet(PlatformViewSet):
         """Containers this key's user may drive: owned + shared as collaborator.
         Collaborators can inspect/exec/manage files but not destroy."""
         return (
-            Container.objects.filter(
-                Q(user=self.request.user) | Q(allowed_users=self.request.user)
-            )
-            .exclude(is_pool=True)
+            Container.visible_containers_for(self.request.user)
             .select_related("node", "container_type")
             .distinct()
         )
@@ -102,22 +124,6 @@ class ContainerViewSet(PlatformViewSet):
             return self._owned().get(pk=pk)
         except (Container.DoesNotExist, ValueError, TypeError):
             raise APIError("not_found", "Container not found")
-
-    def _resolve_type(self, quota, value) -> ContainerType:
-        # Numeric → exact pk.
-        try:
-            return ContainerType.objects.get(pk=int(value))
-        except (ValueError, TypeError, ContainerType.DoesNotExist):
-            pass
-        # By name: prefer one the user is allowed to use, since names can collide
-        # with seeded/other types. Fall back to a global match (the allowed/credit
-        # checks downstream still gate it).
-        ct = quota.allowed_types.filter(container_type_name=str(value)).first()
-        if ct is None:
-            ct = ContainerType.objects.filter(container_type_name=str(value)).first()
-        if ct is None:
-            raise APIError("invalid_request", f"Unknown container type '{value}'")
-        return ct
 
     # --- collection ------------------------------------------------------
 
@@ -157,6 +163,7 @@ class ContainerViewSet(PlatformViewSet):
         expires_at = timezone.now() + timedelta(seconds=ttl) if ttl else None
         name = data_in.get("name") or None
 
+        idempotency.claim(cache_key)
         try:
             container, warning, _from_pool = orchestration.claim_or_create_container(
                 user=request.user,
@@ -168,10 +175,15 @@ class ContainerViewSet(PlatformViewSet):
                 first_start=False,
             )
         except orchestration.NoNodeAvailable:
+            idempotency.release(cache_key)
             raise APIError(
                 "node_unavailable", "No node available to place the container"
             )
 
+        except (requests.RequestException, ValueError) as exc:
+            raise APIError(
+                "upstream_error", "VM creation could not be confirmed"
+            ) from exc
         out = ContainerSerializer(container).data
         if warning:
             out["warning"] = warning
@@ -182,21 +194,17 @@ class ContainerViewSet(PlatformViewSet):
 
     def retrieve(self, request, pk=None):
         c = self._get(pk)
-        try:
-            resp = orchestration.get_service(c).get_vm(str(c.container_id))
-            new_state = resp.get("state")
-            if new_state and new_state != c.status:
-                c.status = new_state
-                c.save(update_fields=["status"])
-        except Exception:
-            pass
+        refresh_one(c, orchestration.get_service(c))
         return Response(ContainerSerializer(c).data)
 
     def destroy(self, request, pk=None):
         # Deleting a container is owner-only; collaborators can drive it but not
         # destroy it. (`create` mints a container owned by the key user.)
         c = self._get_owned(pk)
-        vmops.destroy(c)
+        if not vmops.destroy(c):
+            return Response(
+                {"status": "deletion pending"}, status=status.HTTP_202_ACCEPTED
+            )
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     # --- actions ---------------------------------------------------------
@@ -207,12 +215,9 @@ class ContainerViewSet(PlatformViewSet):
         ser = ContainerActionSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
         name = ser.validated_data["action"]
+        if name in ("start", "restart") and orchestration.check_quota(c.user) is None:
+            raise APIError("quota_exceeded", "Owner has no active quota")
         vmops.action(c, name)
-        if name in ("start", "restart"):
-            c.desired_state = Container.DesirableStatus.RUNNING
-        elif name == "stop":
-            c.desired_state = Container.DesirableStatus.STOPPED
-        c.save(update_fields=["desired_state"])
         return Response({"status": "ok", "action": name})
 
     @action(detail=True, methods=["post"], url_path="exec")

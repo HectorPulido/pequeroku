@@ -19,8 +19,9 @@ import base64
 import http.client
 import io
 import socket
+from contextlib import ExitStack
 from dataclasses import dataclass, field
-from typing import Iterator
+from typing import Callable, Iterator, cast
 
 from models import VMRecord, VMProxyRequest, VMProxyResponse
 from .preview_pool import borrow_preview
@@ -91,51 +92,51 @@ class _BufferSocket:
         return io.BytesIO(self._data)
 
 
-def proxy_request(vm: VMRecord, req: VMProxyRequest) -> VMProxyResponse:
-    """Forward one HTTP request into the VM app and return the raw response."""
-    fwd_headers = build_forward_headers(req.headers, req.target_port)
+def _send_request(resources: ExitStack, vm: VMRecord, req: VMProxyRequest):
+    """Open one tunnel, returning the SSH loan only after the channel closes."""
+    headers = build_forward_headers(req.headers, req.target_port)
     body = base64.b64decode(req.body_b64) if req.body_b64 else b""
     if body:
-        fwd_headers["Content-Length"] = str(len(body))
-    method = req.method.upper()
+        headers["Content-Length"] = str(len(body))
+    cli = resources.enter_context(borrow_preview(vm))
+    transport = cli.get_transport()
+    if transport is None:
+        raise ConnectionError("No SSH transport")
+    try:
+        chan = transport.open_channel(
+            "direct-tcpip", ("127.0.0.1", req.target_port), ("127.0.0.1", 0)
+        )
+    except Exception as exc:
+        raise ConnectionError(
+            f"Cannot reach app on port {req.target_port}: {exc}"
+        ) from exc
+    resources.callback(chan.close)
+    chan.settimeout(req.timeout)
+    chan.sendall(_encode_request(req.method.upper(), req.path or "/", headers, body))
+    return chan
 
-    with borrow_preview(vm) as cli:
-        transport = cli.get_transport()
-        if transport is None:
-            return VMProxyResponse(ok=False, status=502, reason="No SSH transport")
 
-        try:
-            chan = transport.open_channel(
-                "direct-tcpip",
-                ("127.0.0.1", req.target_port),  # app inside the guest
-                ("127.0.0.1", 0),
-            )
-        except Exception as e:
-            # No listener on that port inside the VM (app not started yet).
-            return VMProxyResponse(
-                ok=False,
-                status=502,
-                reason=f"Cannot reach app on port {req.target_port}: {e}",
-            )
+def _response(data: bytes, method: str) -> http.client.HTTPResponse:
+    # HTTPResponse only needs makefile() from the socket.
+    sock = cast(socket.socket, _BufferSocket(data))
+    response = http.client.HTTPResponse(sock, method=method)
+    response.begin()
+    return response
 
-        chan.settimeout(req.timeout)
-        try:
-            chan.sendall(_encode_request(method, req.path or "/", fwd_headers, body))
-            raw = _recv_all(chan)
-        except Exception as e:
-            return VMProxyResponse(ok=False, status=502, reason=f"Proxy error: {e}")
-        finally:
-            try:
-                chan.close()
-            except Exception:
-                pass
+
+def proxy_request(vm: VMRecord, req: VMProxyRequest) -> VMProxyResponse:
+    """Forward one HTTP request into the VM app and return the raw response."""
+    try:
+        with ExitStack() as resources:
+            raw = _recv_all(_send_request(resources, vm, req))
+    except Exception as exc:
+        return VMProxyResponse(ok=False, status=502, reason=f"Proxy error: {exc}")
 
     if not raw:
         return VMProxyResponse(ok=False, status=502, reason="Empty response from app")
 
     try:
-        resp = http.client.HTTPResponse(_BufferSocket(raw), method=method)
-        resp.begin()
+        resp = _response(raw, req.method.upper())
         body_bytes = resp.read()
         out_headers = list(resp.getheaders())
         status = resp.status
@@ -198,6 +199,7 @@ class StreamResult:
     reason: str = ""
     headers: list[tuple[str, str]] = field(default_factory=list)
     body: Iterator[bytes] | None = None
+    close: Callable[[], None] | None = None
 
 
 def _read_head(chan, timeout: float) -> tuple[bytes, bytes]:
@@ -222,8 +224,7 @@ def _read_head(chan, timeout: float) -> tuple[bytes, bytes]:
 
 def _parse_head(head: bytes, method: str) -> tuple[int, str, list[tuple[str, str]]]:
     """Parse a raw HTTP response head into ``(status, reason, headers)``."""
-    resp = http.client.HTTPResponse(_BufferSocket(head + b"\r\n\r\n"), method=method)
-    resp.begin()
+    resp = _response(head + b"\r\n\r\n", method)
     return resp.status, (resp.reason or ""), list(resp.getheaders())
 
 
@@ -316,62 +317,34 @@ def _dechunk(src: Iterator[bytes]) -> Iterator[bytes]:
 
 def proxy_request_stream(vm: VMRecord, req: VMProxyRequest) -> StreamResult:
     """Like ``proxy_request`` but stream the body instead of buffering it."""
-    fwd_headers = build_forward_headers(req.headers, req.target_port)
-    body = base64.b64decode(req.body_b64) if req.body_b64 else b""
-    if body:
-        fwd_headers["Content-Length"] = str(len(body))
-    method = req.method.upper()
-
-    cm = borrow_preview(vm)
-    cli = cm.__enter__()
-    chan = None
-
-    def _cleanup() -> None:
-        if chan is not None:
-            try:
-                chan.close()
-            except Exception:
-                pass
-        try:
-            cm.__exit__(None, None, None)
-        except Exception:
-            pass
-
     try:
-        transport = cli.get_transport()
-        if transport is None:
-            _cleanup()
-            return StreamResult(ok=False, status=502, reason="No SSH transport")
-        try:
-            chan = transport.open_channel(
-                "direct-tcpip",
-                ("127.0.0.1", req.target_port),
-                ("127.0.0.1", 0),
-            )
-        except Exception as e:
-            _cleanup()
-            return StreamResult(
-                ok=False,
-                status=502,
-                reason=f"Cannot reach app on port {req.target_port}: {e}",
-            )
-        chan.settimeout(req.timeout)
-        chan.sendall(_encode_request(method, req.path or "/", fwd_headers, body))
-        head, rest = _read_head(chan, req.timeout)
-        if not head:
-            _cleanup()
-            return StreamResult(ok=False, status=502, reason="Empty response from app")
-        status, reason, headers = _parse_head(head, method)
-        kind, length = _framing(headers)
-        out_headers = [
-            (k, v) for k, v in headers if k.lower() not in _DROP_STREAM_HEADERS
-        ]
-    except Exception as e:
-        _cleanup()
-        return StreamResult(ok=False, status=502, reason=f"Proxy stream error: {e}")
+        with ExitStack() as resources:
+            chan = _send_request(resources, vm, req)
+            head, rest = _read_head(chan, req.timeout)
+            if not head:
+                return StreamResult(
+                    ok=False, status=502, reason="Empty response from app"
+                )
+            method = req.method.upper()
+            status, reason, headers = _parse_head(head, method)
+            kind, length = _framing(headers)
+            out_headers = [
+                (k, v) for k, v in headers if k.lower() not in _DROP_STREAM_HEADERS
+            ]
+            # The body now owns the channel. Closing the stack is idempotent
+            # even if the ASGI client disconnects before the first iteration.
+            streaming = resources.pop_all()
+    except Exception as exc:
+        return StreamResult(ok=False, status=502, reason=f"Proxy stream error: {exc}")
 
     def body_gen() -> Iterator[bytes]:
-        try:
+        with streaming:
+            if (
+                method == "HEAD"
+                or status in (204, 304)
+                or (kind == "length" and length == 0)
+            ):
+                return
             src = _raw_source(chan, rest, _STREAM_IDLE_TIMEOUT)
             if kind == "chunked":
                 yield from _dechunk(src)
@@ -379,9 +352,12 @@ def proxy_request_stream(vm: VMRecord, req: VMProxyRequest) -> StreamResult:
                 yield from _limit(src, length)
             else:
                 yield from src
-        finally:
-            _cleanup()
 
     return StreamResult(
-        ok=True, status=status, reason=reason, headers=out_headers, body=body_gen()
+        ok=True,
+        status=status,
+        reason=reason,
+        headers=out_headers,
+        body=body_gen(),
+        close=streaming.close,
     )

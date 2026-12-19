@@ -3,7 +3,7 @@ import json
 from typing import cast
 from asgiref.typing import WebSocketScope
 
-from asgiref.sync import sync_to_async
+from channels.db import database_sync_to_async
 from django.apps import apps
 
 from typing import TYPE_CHECKING
@@ -55,7 +55,7 @@ class ContainerAccessMixin:
     """
 
     @staticmethod
-    @sync_to_async
+    @database_sync_to_async
     def _user_owns_container(pk: int, user_pk: int) -> bool:
         User = apps.get_model("auth", "User")
         user = User.objects.get(pk=user_pk)
@@ -65,7 +65,7 @@ class ContainerAccessMixin:
         return Container.can_view_container(user, pk=pk)
 
     @staticmethod
-    @sync_to_async
+    @database_sync_to_async
     def _get_container_simple(pk: int) -> Container | None:
         """
         Returns Container or None.
@@ -73,12 +73,12 @@ class ContainerAccessMixin:
         """
         Container = apps.get_model("vm_manager", "Container")
         try:
-            return Container.objects.get(pk=pk)
+            return Container.workspaces().get(pk=pk)
         except Container.DoesNotExist:
             return None
 
     @staticmethod
-    @sync_to_async
+    @database_sync_to_async
     def _get_container_with_node(
         pk: int, use_select_related: bool = False
     ) -> tuple[Container | None, Node | None]:
@@ -88,7 +88,7 @@ class ContainerAccessMixin:
         """
         Container = apps.get_model("vm_manager", "Container")
         try:
-            qs = Container.objects
+            qs = Container.workspaces()
             if use_select_related:
                 qs = qs.select_related("node")
             obj = qs.get(pk=pk)

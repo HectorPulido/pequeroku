@@ -182,3 +182,20 @@ def test_orphan_tool_call_without_result_still_renders_the_call():
 
     assert len(_events_of(memory, "tool_call")) == 1
     assert _events_of(memory, "tool_result") == []
+
+
+def test_reused_call_ids_only_pair_with_same_step():
+    call = {
+        "role": "assistant",
+        "tool_calls": [
+            {"id": "call_0", "function": {"name": "read", "arguments": "{}"}}
+        ],
+    }
+
+    def result(val):
+        return {"role": "tool", "tool_call_id": "call_0", "content": val}
+
+    events = _events_of(
+        [call, result("first"), call, result("second"), call], "tool_result"
+    )
+    assert [e["output"] for e in events] == ["first", "second"]

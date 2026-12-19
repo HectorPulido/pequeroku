@@ -3,6 +3,7 @@ import type React from "react";
 import type { ConnectionState } from "@/hooks/useAiChat";
 
 interface CommandsPanelProps {
+	disabled: boolean;
 	onNewChat: () => void;
 	onCollapse: () => void;
 	onReconnect: () => void;
@@ -31,6 +32,7 @@ const LOW_USES = 50;
 const CRITICAL_USES = 10;
 
 const CommandsPanel: React.FC<CommandsPanelProps> = ({
+	disabled,
 	onNewChat,
 	onCollapse,
 	onReconnect,
@@ -59,6 +61,7 @@ const CommandsPanel: React.FC<CommandsPanelProps> = ({
 		<div className="flex flex-col gap-2 p-3">
 			<button
 				type="button"
+				disabled={disabled}
 				onClick={onNewChat}
 				className="flex items-center gap-2 rounded-lg border border-gray-800 bg-[#111827] px-4 py-2.5 text-sm font-medium text-gray-100 transition hover:border-indigo-600 hover:bg-[#151d2e]"
 			>
@@ -89,6 +92,7 @@ const CommandsPanel: React.FC<CommandsPanelProps> = ({
 									>
 										<button
 											type="button"
+											disabled={disabled}
 											onClick={() => onSwitchConversation(id)}
 											className="flex min-w-0 flex-1 items-center gap-2 text-left"
 										>
@@ -99,6 +103,7 @@ const CommandsPanel: React.FC<CommandsPanelProps> = ({
 										</button>
 										<button
 											type="button"
+											disabled={disabled}
 											onClick={() => onDeleteConversation(id)}
 											title="Delete conversation"
 											aria-label={`Delete conversation ${id}`}

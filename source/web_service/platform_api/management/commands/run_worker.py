@@ -28,7 +28,7 @@ class Command(BaseCommand):
         with transaction.atomic():
             run = (
                 Run.objects.select_for_update(skip_locked=True)
-                .filter(status=Run.Status.PENDING)
+                .filter(status=Run.Status.PENDING, is_async=True)
                 .order_by("created_at")
                 .first()
             )
@@ -40,17 +40,13 @@ class Command(BaseCommand):
             return run
 
     def run_once(self) -> int:
+        runs.expire_abandoned()
         processed = 0
         while True:
             run = self._claim_one()
             if run is None:
                 break
-            try:
-                runs.execute_run(run)
-            except Exception as e:  # pragma: no cover - defensive
-                self.stderr.write(
-                    self.style.ERROR(f"[run_worker] run {run.pk} failed: {e}")
-                )
+            runs.execute_claimed(run)
             processed += 1
         return processed
 

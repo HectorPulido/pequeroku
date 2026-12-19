@@ -20,7 +20,9 @@ from typing import Optional
 
 
 class Event:
-    """Common base of all events (only for ``isinstance`` and typing)."""
+    """Events carry the depth of the agent that produced them."""
+
+    depth: int | None
 
 
 # -- streaming assistant text --------------------------------------------- #
@@ -106,6 +108,8 @@ def event_to_dict(event: Event) -> dict:
     Useful for an API/web: ``json.dumps(event_to_dict(ev))`` for each event in the
     stream (e.g. in Server-Sent Events or a websocket).
     """
+    if not dataclasses.is_dataclass(event):
+        raise TypeError("Expected a dataclass event")
     data = dataclasses.asdict(event)
     data["type"] = type(event).__name__
     return data

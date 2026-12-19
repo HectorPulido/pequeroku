@@ -220,3 +220,22 @@ def test_grep_returns_path_and_line():
     ctx = make_ctx(client)
     out = f.GrepTool().execute({"pattern": "TODO", "include": "*.py"}, ctx)
     assert "/app/a.py: TODO: x" in out
+
+
+def test_edit_create_does_not_overwrite_and_replace_all_is_nonoverlapping():
+    client = FakeVMClient()
+    client.fs["/app/file"] = "keep"
+    result = f.EditTool().execute(
+        {"filePath": "file", "oldString": "", "newString": "new"}, make_ctx(client)
+    )
+    assert result.startswith("Error") and client.fs["/app/file"] == "keep"
+    assert f.apply_edit("aaaaa", "aa", "b", True) == "bba"
+
+
+def test_rejected_write_is_not_reported_as_success():
+    from ai_services.minicode.storage import StorageError
+
+    client = FakeVMClient()
+    client.upload_files = lambda *args: {"ok": False}
+    with pytest.raises(StorageError):
+        f.WriteTool().execute({"filePath": "foo", "content": "data"}, make_ctx(client))

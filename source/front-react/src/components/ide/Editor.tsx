@@ -1,11 +1,18 @@
-import Editor, { type BeforeMount } from "@monaco-editor/react";
+import Editor, { type BeforeMount, loader } from "@monaco-editor/react";
 import type { editor } from "monaco-editor";
 import type React from "react";
 import { useCallback, useEffect, useMemo, useRef } from "react";
+import { buildAppUrl } from "@/lib/appBase";
 import type { Theme } from "@/lib/theme";
+
+// Use the pinned Monaco distribution from this installation, including workers.
+const vs = import.meta.env.DEV ? "node_modules/monaco-editor/min/vs" : "monaco/vs";
+loader.config({ paths: { vs: buildAppUrl(vs) } });
 
 interface EditorProps {
 	content: string;
+	readOnly: boolean;
+	reveal?: { line: number };
 	onChange: (content: string) => void;
 	theme: Theme;
 	language: string;
@@ -73,6 +80,8 @@ const defineThemes = (monaco: MonacoNamespace) => {
 
 const MonacoEditor: React.FC<EditorProps> = ({
 	content,
+	readOnly,
+	reveal,
 	onChange,
 	theme,
 	language,
@@ -87,6 +96,7 @@ const MonacoEditor: React.FC<EditorProps> = ({
 
 	const computedOptions = useMemo<editor.IStandaloneEditorConstructionOptions>(() => {
 		return {
+			readOnly,
 			minimap: { enabled: !isMobile },
 			fontSize: isMobile ? 16 : 13,
 			wordWrap: isMobile ? "on" : "off",
@@ -102,7 +112,7 @@ const MonacoEditor: React.FC<EditorProps> = ({
 			automaticLayout: true,
 			smoothScrolling: !isMobile,
 		};
-	}, [isMobile]);
+	}, [isMobile, readOnly]);
 
 	useEffect(() => {
 		if (editorRef.current) {
@@ -110,8 +120,19 @@ const MonacoEditor: React.FC<EditorProps> = ({
 		}
 	}, [computedOptions]);
 
+	const revealLine = useCallback(
+		(instance: editor.IStandaloneCodeEditor | null) => {
+			if (!instance || !reveal || readOnly) return;
+			instance.setPosition({ lineNumber: reveal.line, column: 1 });
+			instance.revealLineInCenter(reveal.line);
+			instance.focus();
+		},
+		[reveal, readOnly],
+	);
+	useEffect(() => revealLine(editorRef.current), [revealLine]);
 	const handleMount = (instance: editor.IStandaloneCodeEditor) => {
 		editorRef.current = instance;
+		revealLine(instance);
 		instance.updateOptions(computedOptions);
 		const emitPosition = () => {
 			const position = instance.getPosition();

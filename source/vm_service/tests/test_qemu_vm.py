@@ -6,14 +6,27 @@ import models
 import qemu_manager.vm as qvm
 
 
+@pytest.fixture(autouse=True)
+def native_user(monkeypatch):
+    monkeypatch.setattr(qvm.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(qvm.settings, "VM_MANAGED", False)
+    monkeypatch.setattr(qvm.settings, "VM_PRIVATE_UIDS", False)
+
+
 class FakePopen:
-    def __init__(self, args, stdout=None, stderr=None, preexec_fn=None):
+    def __init__(self, args, stdout=None, stderr=None, **kwargs):
         self.args = args
-        self._rc = None
+        self._rc: int | None = None
         # emulate a file-like with read() in failure path
         self.stdout = types.SimpleNamespace(read=lambda: b"")
 
     def poll(self):
+        return self._rc
+
+    def terminate(self):
+        self._rc = -15
+
+    def wait(self, timeout=None):
         return self._rc
 
     def set_returncode(self, rc):
@@ -55,7 +68,7 @@ def test_start_vm_success_x86(monkeypatch, tmp_path):
     monkeypatch.setattr(qvm, "vm_qemu_x86_args", fake_vm_x86_args)
 
     # Spy on seed/overlay creation
-    called = {"overlay": None, "seed": None}
+    called: dict[str, object] = {"overlay": None, "seed": None}
 
     def fake_make_overlay(base_image, overlay, disk_gib):
         called["overlay"] = (base_image, overlay, disk_gib)
@@ -69,12 +82,12 @@ def test_start_vm_success_x86(monkeypatch, tmp_path):
     # Popen and wait_ssh
     popen_calls = {}
 
-    def fake_popen(args, stdout=None, stderr=None, preexec_fn=None):
+    def fake_popen(args, stdout=None, stderr=None, **kwargs):
         popen_calls["args"] = list(args)
         popen_calls["stdout"] = stdout
         popen_calls["stderr"] = stderr
-        popen_calls["preexec_fn"] = preexec_fn
-        return FakePopen(args, stdout, stderr, preexec_fn)
+        popen_calls.update(kwargs)
+        return FakePopen(args, stdout, stderr, **kwargs)
 
     monkeypatch.setattr(qvm.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(qvm, "wait_ssh", lambda **kwargs: True)
@@ -84,8 +97,8 @@ def test_start_vm_success_x86(monkeypatch, tmp_path):
     with open(pidfile, "w", encoding="utf-8") as f:
         f.write("999999")
 
-    # Force _pid_alive to False so stale pidfile is removed
-    monkeypatch.setattr(qvm, "_pid_alive", lambda pid: False)
+    # Force pid_alive to False so stale pidfile is removed
+    monkeypatch.setattr(qvm, "pid_alive", lambda pid: False)
 
     # Run
     proc = qvm.start_vm(workdir, vcpus=2, mem_mib=1024, disk_gib=8)
@@ -123,7 +136,9 @@ def test_start_vm_success_x86(monkeypatch, tmp_path):
         os.path.basename(workdir),
     )
 
-    # Popen called with our args and preexec_fn passed
+    assert "preexec_fn" not in popen_calls
+    assert popen_calls["start_new_session"] and popen_calls["umask"] == 0o077
+    assert "AUTH_TOKEN" not in popen_calls["env"]
     assert popen_calls["args"] == ["QEMU-X86", "-dummy"]
 
     # Stale pidfile removed by _clear_stale_pidfile
@@ -366,7 +381,8 @@ def test_start_vm_adopts_running_vm(monkeypatch, tmp_path):
     with open(pidfile, "w", encoding="utf-8") as f:
         f.write("4242")
 
-    monkeypatch.setattr(qvm, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(qvm.isolation, "matches_vm", lambda pid, path: True)
+    monkeypatch.setattr(qvm, "pid_alive", lambda pid: True)
     monkeypatch.setattr(qvm, "_port_from_cmdline", lambda pid: 34567)
     monkeypatch.setattr(qvm, "wait_ssh", lambda **kwargs: True)
 
@@ -404,19 +420,21 @@ def test_start_vm_relaunches_when_running_vm_unusable(monkeypatch, tmp_path):
     with open(pidfile, "w", encoding="utf-8") as f:
         f.write("4242")
 
-    monkeypatch.setattr(qvm, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(qvm.isolation, "matches_vm", lambda pid, path: True)
+    monkeypatch.setattr(qvm, "pid_alive", lambda pid: True)
     # Port can't be recovered -> unusable -> must kill and relaunch.
     monkeypatch.setattr(qvm, "_port_from_cmdline", lambda pid: None)
     killed = {"v": False}
-    monkeypatch.setattr(qvm, "_kill_pgrp", lambda pid: killed.__setitem__("v", True))
-    monkeypatch.setattr(qvm, "_clear_stale_pidfile", lambda p: None)
+    monkeypatch.setattr(
+        qvm, "stop_process", lambda pid, path: killed.__setitem__("v", True)
+    )
     monkeypatch.setattr(qvm, "wait_ssh", lambda **kwargs: True)
 
     launched = {"v": False}
 
-    def fake_popen(args, stdout=None, stderr=None, preexec_fn=None):
+    def fake_popen(args, stdout=None, stderr=None, **kwargs):
         launched["v"] = True
-        return FakePopen(args, stdout, stderr, preexec_fn)
+        return FakePopen(args, stdout, stderr, **kwargs)
 
     monkeypatch.setattr(qvm.subprocess, "Popen", fake_popen)
 

@@ -1,17 +1,19 @@
-"""The ephemeral-run lifecycle, shared by the sync path and the async worker.
+"""Execute synchronous and asynchronous jobs after a single caller has claimed them.
 
-``execute_run`` is the single code path: claim/boot a VM (with a TTL so it can
-never orphan), wait until it's ready, push files, run the command, capture the
-result, and destroy the VM. Sync runs call it inline; the worker calls it for
-each pending row.
+Both paths use the same readiness deadline, save the command result before
+cleanup and leave a TTL for the reaper if the worker dies.
 """
 
 from __future__ import annotations
 
+import logging
+import math
 import time
 from datetime import timedelta
 
+import requests
 from django.utils import timezone
+from vm_manager.observations import state_of
 
 from vm_manager import orchestration
 
@@ -19,8 +21,10 @@ from . import vmops
 from .errors import APIError
 from .models import Run
 
+logger = logging.getLogger(__name__)
+
 # Extra time-to-live granted to a run's VM beyond its command timeout, so the
-# reaper kills it even if the worker dies mid-run. The run can never orphan a VM.
+# reaper can finish cleanup if the worker dies mid-run.
 _TTL_MARGIN_SECONDS = 60
 
 # How long to wait for an on-demand VM to reach 'running' before giving up.
@@ -30,33 +34,73 @@ _READY_POLL_SECONDS = 2
 def _wait_running(container, deadline: float) -> bool:
     """Poll the node until the VM is 'running' (SSH-ready) or the deadline passes."""
     svc = orchestration.get_service(container)
-    while True:
+    key = str(container.container_id)
+    while time.monotonic() < deadline:
         try:
-            state = svc.get_vm(str(container.container_id)).get("state")
+            state = state_of(svc.get_vm(key), key)
             if state == "running":
                 return True
             if state == "error":
                 return False
-        except Exception:
+        except (requests.RequestException, OSError, ValueError):
             pass
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(_READY_POLL_SECONDS)
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(_READY_POLL_SECONDS, remaining))
+    return False
+
+
+def _fail_unfinished(run_id, reason):
+    return Run.objects.filter(pk=run_id, status=Run.Status.RUNNING).update(
+        status=Run.Status.FAILED,
+        finished_at=timezone.now(),
+        files=[],
+        error_code="internal_error",
+        stderr=reason,
+    )
+
+
+def expire_abandoned():
+    """Never replay commands after a worker crash. Allow a grace period for cleanup."""
+    now = timezone.now()
+    candidates = Run.objects.filter(
+        status=Run.Status.RUNNING, started_at__lt=now - timedelta(minutes=5)
+    )
+    for pk, started, timeout in candidates.values_list(
+        "pk", "started_at", "timeout_seconds"
+    ).iterator():
+        if started + timedelta(seconds=timeout + 300) < now:
+            _fail_unfinished(pk, "Worker lost. Command outcome unknown.")
+
+
+def execute_claimed(run: Run) -> None:
+    try:
+        execute_run(run)
+    except Exception:
+        logger.exception("Failed to finalize run %s", run.pk)
+        _fail_unfinished(run.pk, "Worker failed. Command outcome unknown.")
+        run.refresh_from_db()
 
 
 def execute_run(run: Run) -> Run:
     """Run the full lifecycle and persist the outcome onto ``run``."""
     start = time.monotonic()
-    if run.started_at is None:
-        run.started_at = timezone.now()
-    run.status = Run.Status.RUNNING
-    run.save(update_fields=["status", "started_at"])
+    if run.status != Run.Status.RUNNING or run.started_at is None:
+        raise ValueError("Run must be claimed before execution")
 
     container = None
     try:
         ct = run.container_type
         if ct is None:
             raise APIError("invalid_request", "Run has no container type")
+
+        if run.is_async:
+            # A queued job can outlive the authorization used when submitted.
+            quota = orchestration.check_quota(run.user)
+            if not quota or not quota.can_create_container(ct):
+                raise APIError(
+                    "quota_exceeded", "Run is no longer allowed by the current quota"
+                )
 
         expires_at = timezone.now() + timedelta(
             seconds=int(run.timeout_seconds) + _TTL_MARGIN_SECONDS
@@ -81,30 +125,54 @@ def execute_run(run: Run) -> Run:
         if run.files:
             vmops.upload_files(container, run.files, dest_path="/app")
 
-        result = vmops.exec_sh(container, run.command, timeout=int(run.timeout_seconds))
+        remaining = math.ceil(deadline - time.monotonic())
+        if remaining <= 0:
+            run.status = Run.Status.TIMEOUT
+            run.error_code = "timeout"
+            run.stderr = "Run timed out before command execution"
+            return run
+        result = vmops.exec_sh(container, run.command, timeout=remaining)
         run.stdout = result["stdout"]
         run.stderr = result["stderr"]
         run.exit_code = result["exit_code"]
         run.truncated = result["truncated"]
         run.status = Run.Status.SUCCEEDED
+    except orchestration.NoNodeAvailable:
+        run.status = Run.Status.FAILED
+        run.error_code = "node_unavailable"
+        run.stderr = "No eligible node with sufficient capacity"
     except APIError as e:
         run.status = Run.Status.FAILED
         run.error_code = e.code
         if not run.stderr:
             run.stderr = e.message
-    except Exception as e:  # pragma: no cover - defensive
+    except Exception:  # pragma: no cover - defensive
         run.status = Run.Status.FAILED
         run.error_code = "internal_error"
         if not run.stderr:
-            run.stderr = str(e)
+            logger.exception("Run %s failed", run.pk)
+            run.stderr = "Run failed"
     finally:
-        if container is not None:
-            # Always tear down the ephemeral VM; never leave it for the user.
-            vmops.destroy(container)
-            run.container = None
+        # Store the command outcome before attempting any remote cleanup.
+        # The container FK is cleared by SET_NULL only on confirmed deletion.
         run.duration_ms = int((time.monotonic() - start) * 1000)
         run.finished_at = timezone.now()
-        run.files = []  # don't keep uploaded payloads around after the run
-        run.save()
-
+        run.files = []
+        fields = (
+            "duration_ms",
+            "finished_at",
+            "files",
+            "status",
+            "error_code",
+            "stdout",
+            "stderr",
+            "exit_code",
+            "truncated",
+        )
+        Run.objects.filter(pk=run.pk, status=Run.Status.RUNNING).update(
+            **{field: getattr(run, field) for field in fields}
+        )
+        if container is not None:
+            vmops.destroy(container)
+        run.refresh_from_db()
     return run

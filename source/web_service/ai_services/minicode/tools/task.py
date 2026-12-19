@@ -8,7 +8,7 @@ is foreground: it returns the child's final report. The actual bridge is provide
 
 from __future__ import annotations
 
-from typing import Iterator
+from typing import Generator
 
 from ..events import Event
 from .base import Tool, ToolContext
@@ -42,7 +42,7 @@ class TaskTool(Tool):
         "required": ["description", "prompt", "subagent_type"],
     }
 
-    def execute(self, args: dict, ctx: ToolContext) -> Iterator[Event]:
+    def execute(self, args: dict, ctx: ToolContext) -> Generator[Event, None, str]:
         # Generator: forwards (with ``yield from``) the subagent's live events and
         # returns its final report as text for the model.
         agent_type = args.get("subagent_type", "general")

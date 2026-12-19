@@ -7,17 +7,14 @@ services:
         required: false
     volumes:
       - ./vm_data:/app/vm_data
-      - /Users/hectorpulido/.ssh/id_ed25519:/root/.ssh/id_vm_pequeroku:ro
-      - /Users/hectorpulido/.ssh/id_ed25519.pub:/root/.ssh/id_vm_pequeroku.pub:ro
+      - ${VM_SSH_KEY:-/Users/hectorpulido/.ssh/id_ed25519}:/root/.ssh/id_vm_pequeroku:ro
+      - ${VM_SSH_KEY:-/Users/hectorpulido/.ssh/id_ed25519}.pub:/root/.ssh/id_vm_pequeroku.pub:ro
     # devices:
     #     - /dev/kvm:/dev/kvm
-    # security_opt:
-    #     - seccomp=unconfined
     environment:
       VM_SSH_PRIVKEY: /root/.ssh/id_vm_pequeroku
       VM_BASE_IMAGE: /app/vm_data/base/debian12-golden.qcow2
-      # Pre-baked golden image (scripts/build-golden.sh): skip cloud-init so SSH is ready in ~10s.
-      VM_USE_CLOUD_INIT: "false"
+      # Use the image metadata. Set VM_USE_CLOUD_INIT in vm_service/.env to override.
     cap_add:
       - NET_ADMIN
     networks:

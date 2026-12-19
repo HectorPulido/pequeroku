@@ -39,6 +39,9 @@ class FakeVMClient:
         FakeVMClient.created.append((self.node.pk, vid))
         return {"id": vid}
 
+    def get_vms(self, ids):
+        return [{"id": key, "state": "running"} for key in ids]
+
     def delete_vm(self, vm_id):
         FakeVMClient.deleted.append(vm_id)
         return {"status": "deleted"}
@@ -373,3 +376,45 @@ def test_pool_vms_hidden_from_list_api(fake_vm):
     su_ids = {c["id"] for c in sclient.get(reverse("container-list")).json()}
     assert own.pk in su_ids
     assert not (pool_ids & su_ids)
+
+
+@pytest.mark.parametrize("cpu,memory", [(1, 0), (0, 1024)])
+def test_headroom_only_applies_to_new_warm_vms(fake_vm, settings, cpu, memory):
+    from vm_manager.capacity import reserve
+
+    settings.VM_POOL_RESERVE_VCPUS = cpu
+    settings.VM_POOL_RESERVE_MEMORY_MB = memory
+    ContainerType.objects.update(poolable=False, pool_target=0)
+    node = create_node(capacity_vcpus=2, capacity_mem_mb=2048)
+    _poolable_type(target=2)
+    assert pool.replenish_pools([node]) == 1
+    assert pool.replenish_pools([node]) == 0
+    with reserve(node, 1, 1024, 5):
+        assert node.get_free_resources() == (0, 0)
+
+
+def test_trim_prefers_failed_surplus_without_crossing_nodes(fake_vm):
+    first = create_node()
+    second = create_node(name="second")
+    plan = _poolable_type(target=1)
+    _make_warm(first, plan, status="error", container_id="failed")
+    _make_warm(first, plan, container_id="ready")
+    _make_warm(second, plan, status="provisioning", container_id="booting")
+    assert pool.pool_summary([first, second]) == dict(
+        ready=1, failed=1, preparing=1, total=3
+    )
+    assert pool.trim_pools([first, second]) == 1
+    assert FakeVMClient.deleted == ["failed"]
+
+
+def test_prewarm_idle_query_count_is_constant(fake_vm, django_assert_num_queries):
+    ContainerType.objects.update(poolable=False, pool_target=0)
+    nodes = [create_node(name=f"node-{i}") for i in range(4)]
+    for i in range(3):
+        plan = _poolable_type(name=f"plan-{i}", target=1)
+        for node in nodes:
+            _make_warm(node, plan, container_id=f"{node.pk}-{i}")
+    with django_assert_num_queries(4):
+        assert pool.replenish_pools(nodes) == 0
+    with django_assert_num_queries(2):
+        assert pool.trim_pools(nodes) == 0

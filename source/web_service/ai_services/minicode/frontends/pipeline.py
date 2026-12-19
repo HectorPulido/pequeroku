@@ -18,10 +18,9 @@ SYNC ↔ ASYNC BRIDGE
 The minicode core is synchronous (sync OpenAI client, tools that do HTTP to the
 VM), and the contract is async. We run the agent's generator in a thread
 (``asyncio.to_thread``) — that is where ALL the blocking work lives (OpenAI, VM
-calls, Django ORM) — and for each event we schedule its async callback on the event
-loop with ``run_coroutine_threadsafe`` and wait: this way nothing blocks the
-Channels loop and event order is preserved. This fundamentally fixes the event-loop
-blocking the previous agent had.
+calls, Django ORM). We forward the first delta immediately, batch bursts of
+text and flush before structured events. Waiting for each delivery with
+``run_coroutine_threadsafe`` preserves order and bounds pending callbacks.
 
 CREDENTIALS
 Read from the DB's ``Config`` table (openai_api_key / openai_api_url /
@@ -31,39 +30,31 @@ openai_model). The read happens inside the worker thread, never on the event loo
 from __future__ import annotations
 
 import asyncio
+import logging
+from contextlib import ExitStack, closing
+from threading import Event
+from time import monotonic
+
+from django.db import close_old_connections
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from ..agent import Agent
 from ..config import Config
-from ..custom_tools import discover_custom_tools
+from ..custom_tools import discover_custom_tools, CUSTOM_TOOLS_DIR
 from ..mcp import discover_mcp_tools
-from ..project import load_project_doc
-from ..skills import discover_skills
+from ..project import load_project_doc, list_manifests
+from ..skills import discover_skills, SKILLS_DIR
 from ..events import (
     AssistantTextDelta,
     AssistantTextEnd,
     AssistantTextStart,
-    Error,
-    Info,
-    SubagentFinished,
-    SubagentStarted,
     ToolCallStarted,
-    ToolResult,
-    TodosUpdated,
     Usage,
 )
+from .timeline import payload, _synth_command as _synth_command, _cap as _cap
 from ..llm import LLM
 from ..session import Session
-
-# Cap for free-form text fields forwarded to the UI (tool output, subagent prompt),
-# so a huge command output doesn't blow up the websocket frame.
-_EVENT_TEXT_CAP = 4000
-
-
-def _cap(text: object, limit: int = _EVENT_TEXT_CAP) -> str:
-    s = "" if text is None else str(text)
-    return s if len(s) <= limit else s[:limit] + "\n…[truncated]"
 
 
 # --------------------------------------------------------------------------- #
@@ -75,12 +66,14 @@ class TokenUsage:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    model: str = ""
 
     def add_usage(self, other: "TokenUsage") -> "TokenUsage":
         return TokenUsage(
             self.prompt_tokens + other.prompt_tokens,
             self.completion_tokens + other.completion_tokens,
             self.total_tokens + other.total_tokens,
+            self.model or other.model,
         )
 
 
@@ -135,8 +128,9 @@ def _build_config(container_obj: Any, check_vm_request=None) -> Config:
         config.project_doc = load_project_doc(config)
     except Exception:
         config.project_doc = None
+    manifests = list_manifests(config, SKILLS_DIR, CUSTOM_TOOLS_DIR)
     try:
-        config.skills = discover_skills(config)
+        config.skills = discover_skills(config, manifests)
     except Exception:
         config.skills = []
     # MCP: connect to remote servers declared in /app/.pequenin/mcp.json and expose
@@ -147,32 +141,10 @@ def _build_config(container_obj: Any, check_vm_request=None) -> Config:
         config.mcp_tools = []
     # Custom tools defined in /app/.pequenin/tools/ (run inside the VM).
     try:
-        config.custom_tools = discover_custom_tools(config)
+        config.custom_tools = discover_custom_tools(config, manifests)
     except Exception:
         config.custom_tools = []
     return config
-
-
-def _synth_command(name: str, args: dict) -> str:
-    """Compact text for ``on_tool_call`` (the frontend renders it as context)."""
-    if name == "bash":
-        return str(args.get("command", ""))
-    if name == "process":
-        return (
-            f"process {args.get('action', 'status')} {args.get('job_id', '')}".strip()
-        )
-    if name == "read_memories":
-        return "read_memories"
-    if name in ("save_memory", "edit_memory", "delete_memory"):
-        return f"{name} {args.get('id', '')}".strip()
-    for key in ("filePath", "pattern", "path", "url", "search_query"):
-        if key in args:
-            return f"{name} {args[key]}"
-    if name == "task":
-        return f"task:{args.get('subagent_type', 'general')} {args.get('description', '')}".strip()
-    if name == "todowrite":
-        return f"todowrite ({len(args.get('todos', []))} items)"
-    return name
 
 
 def _final_messages(session: Session, fallback: str) -> list[dict]:
@@ -192,9 +164,181 @@ def _final_messages(session: Session, fallback: str) -> list[dict]:
     return out
 
 
-# --------------------------------------------------------------------------- #
-# The contract's single entry point
-# --------------------------------------------------------------------------- #
+logger = logging.getLogger(__name__)
+
+
+async def _deliver(callback, *args, **kwargs):
+    """Presentation failures never trigger a retry of a tool or a model request."""
+    try:
+        await callback(*args, **kwargs)
+    except Exception as exc:
+        logger.warning("Agent callback failed (%s)", type(exc).__name__)
+
+
+@dataclass
+class _Bridge:
+    loop: asyncio.AbstractEventLoop
+    stopped: Event
+    usage: TokenUsage
+    on_chunk: Callable
+    on_tool_call: Callable
+    on_start: Callable
+    on_finish: Callable
+    on_event: Callable | None
+    check_access: Callable | None
+
+    waiting: Any = None
+    unfinished: str = ""
+
+    def stop(self):
+        self.stopped.set()
+        waiting = self.waiting
+        if waiting is not None:
+            waiting.cancel()
+
+    def wait(self, coro):
+        if self.stopped.is_set() or self.loop.is_closed():
+            coro.close()
+            return False
+        future = asyncio.run_coroutine_threadsafe(coro, self.loop)
+        self.waiting = future
+        try:
+            if self.stopped.is_set():
+                future.cancel()
+            return future.result()
+        finally:
+            self.waiting = None
+
+    def allowed(self):
+        if self.stopped.is_set():
+            return False
+        if self.check_access is not None:
+            ok = self.wait(self.check_access())
+            if not ok:
+                self.stopped.set()
+        return not self.stopped.is_set()
+
+    def send(self, callback, *args, **kwargs):
+        if callback and not self.stopped.is_set():
+            self.wait(_deliver(callback, *args, **kwargs))
+
+    def structured(self, event):
+        data = payload(event)
+        if data is None:
+            return
+        if isinstance(event, Usage):
+            self.usage.prompt_tokens += event.prompt_tokens
+            self.usage.completion_tokens += event.completion_tokens
+            self.usage.total_tokens += event.total_tokens
+        if isinstance(event, ToolCallStarted):
+            self.send(self.on_tool_call, event.name, command=data["command"])
+        self.send(self.on_event, data)
+
+    def checkpoint(self, event):
+        # A generator resumes inside the tool, so check *after* its callbacks.
+        self.structured(event)
+        return not isinstance(event, ToolCallStarted) or self.allowed()
+
+    def _flush(self, pending):
+        if pending:
+            self.send(self.on_chunk, "".join(pending))
+            pending.clear()
+
+    def consume(self, events):
+        # Preserve the first token and every event boundary. Bursts are bounded
+        # by count and arrival time, with synchronous backpressure on delivery.
+        block: list[str] | None = None
+        pending: list[str] = []
+        last = 0.0
+
+        try:
+            for event in events:
+                if self.stopped.is_set():
+                    break
+                if isinstance(event, AssistantTextDelta):
+                    if block is None:
+                        block = []
+                        self.send(self.on_start)
+                    block.append(event.text)
+                    pending.append(event.text)
+                    now = monotonic()
+                    if len(block) == 1 or len(pending) >= 32 or now - last >= 0.016:
+                        self._flush(pending)
+                        last = now
+                    continue
+                self._flush(pending)
+                if isinstance(event, AssistantTextStart):
+                    block = []
+                    self.send(self.on_start)
+                elif isinstance(event, AssistantTextEnd):
+                    self.send(self.on_finish, "".join(block or []))
+                    block = None
+                elif not self.checkpoint(event):
+                    break
+        finally:
+            self._flush(pending)
+            if block is not None:
+                self.unfinished = "".join(block)
+                self.send(self.on_finish, self.unfinished)
+
+
+def _close(resource):
+    close = getattr(resource, "close", None)
+    if close:
+        try:
+            close()
+        except Exception as exc:
+            logger.warning("Agent cleanup failed (%s)", type(exc).__name__)
+
+
+def _drive(container, session, bridge):
+    """One worker owns the DB connection, all transports and the generator."""
+    try:
+        with ExitStack() as cleanup:
+            cleanup.callback(close_old_connections)
+            if not bridge.allowed():
+                return
+            config = _build_config(container, bridge.allowed)
+            bridge.usage.model = config.model
+            cleanup.callback(
+                lambda: _close(
+                    getattr(getattr(config, "_vm_client", None), "session", None)
+                )
+            )
+            for client in {
+                id(t._client): t._client
+                for t in config.mcp_tools
+                if hasattr(t, "_client")
+            }.values():
+                cleanup.callback(_close, client)
+            if bridge.stopped.is_set():
+                return
+            llm = LLM(config)
+            cleanup.callback(_close, llm)
+            with closing(Agent(config, llm, session=session).run()) as events:
+                bridge.consume(events)
+            if (
+                not bridge.stopped.is_set()
+                and not session.messages[-1].get("content", "").strip()
+            ):
+                bridge.send(bridge.on_start)
+                bridge.send(bridge.on_chunk, "(no response)")
+                bridge.send(bridge.on_finish, "(no response)")
+    except Exception as exc:
+        # Provider exceptions can contain request headers or the prompt.
+        if bridge.stopped.is_set():
+            return
+        logger.warning("Agent turn failed (%s)", type(exc).__name__)
+        err = "Error running the agent. The response could not be completed."
+        bridge.send(bridge.on_start)
+        bridge.send(bridge.on_chunk, err)
+        bridge.send(bridge.on_finish, err)
+        session.sanitize()
+        if bridge.unfinished:
+            session.add_assistant(bridge.unfinished, [])
+        session.add_assistant(err, [])
+
+
 async def run_pipeline(
     query: str,
     messages: list[dict],
@@ -206,135 +350,23 @@ async def run_pipeline(
     on_event: Callable[[dict], Awaitable[None]] | None = None,
     check_access: Callable[[], Awaitable[bool]] | None = None,
 ) -> tuple[list[dict], TokenUsage]:
-    """Run one agent turn.
-
-    ``on_event`` (optional) receives a structured dict for every core event —
-    tool calls *with their args*, tool *results*, todo updates, subagent
-    start/finish, info/error notices and per-step token usage. It exposes what
-    the agent is doing internally (beyond the streamed answer text) so a UI can
-    render it; callers that don't care can omit it.
-    """
-    loop = asyncio.get_running_loop()
-
-    session = Session()  # no memory_path: persistence is handled by the consumer
-    # The consumer hands us back verbatim what we returned on the previous turn
-    # (OpenAI format); Session.sanitize() repairs any mismatch on startup.
+    """Stream one turn in order. Cancellation prevents subsequent model and tool calls."""
+    session = Session()
     session.messages = [m for m in (messages or []) if isinstance(m, dict)]
     session.add_user(query)
-
-    usage = TokenUsage()
-
-    async def _safe(callback, *call_args, **call_kwargs) -> None:
-        # Best-effort callbacks: an exception in the UI must never break the turn.
-        try:
-            await callback(*call_args, **call_kwargs)
-        except Exception:
-            pass
-
-    def _on_loop(coro):
-        # From the worker thread: schedule the callback on the loop and wait (preserves order).
-        return asyncio.run_coroutine_threadsafe(coro, loop).result()
-
-    def _emit(payload: dict) -> None:
-        if on_event is not None:
-            _on_loop(_safe(on_event, payload))
-
-    def drive() -> None:
-        # Runs in a thread: this is where all the blocking work lives (OpenAI, VM, ORM).
-        if check_access is not None and not _on_loop(check_access()):
-            return
-        config = _build_config(
-            container_obj, (lambda: _on_loop(check_access())) if check_access else None
-        )
-        llm = LLM(config)
-        block: list[str] = []
-        try:
-            for event in Agent(config, llm, session=session).run():
-                if isinstance(event, AssistantTextStart):
-                    block = []
-                    _on_loop(_safe(on_start_chunking))
-                elif isinstance(event, AssistantTextDelta):
-                    block.append(event.text)
-                    _on_loop(_safe(on_chunk, event.text))
-                elif isinstance(event, AssistantTextEnd):
-                    _on_loop(_safe(on_finish_chunking, "".join(block)))
-                elif isinstance(event, ToolCallStarted):
-                    command = _synth_command(event.name, event.args or {})
-                    _on_loop(_safe(on_tool_call, event.name, command=command))
-                    _emit(
-                        {
-                            "type": "tool_call",
-                            "name": event.name,
-                            "args": event.args or {},
-                            "command": command,
-                            "depth": event.depth,
-                        }
-                    )
-                    # Agent.run yields this event immediately before calling the
-                    # tool. Recheck here before resuming it, including subagents.
-                    if check_access is not None and not _on_loop(check_access()):
-                        return
-                elif isinstance(event, ToolResult):
-                    _emit(
-                        {
-                            "type": "tool_result",
-                            "name": event.name,
-                            "output": _cap(event.output),
-                            "depth": event.depth,
-                        }
-                    )
-                elif isinstance(event, TodosUpdated):
-                    _emit({"type": "todos", "todos": event.todos, "depth": event.depth})
-                elif isinstance(event, SubagentStarted):
-                    _emit(
-                        {
-                            "type": "subagent_started",
-                            "agent_type": event.agent_type,
-                            "prompt": _cap(event.prompt, 1000),
-                            "depth": event.depth,
-                        }
-                    )
-                elif isinstance(event, SubagentFinished):
-                    _emit(
-                        {
-                            "type": "subagent_finished",
-                            "agent_type": event.agent_type,
-                            "depth": event.depth,
-                        }
-                    )
-                elif isinstance(event, Info):
-                    _emit(
-                        {"type": "info", "message": event.message, "depth": event.depth}
-                    )
-                elif isinstance(event, Error):
-                    _emit(
-                        {
-                            "type": "error",
-                            "message": event.message,
-                            "depth": event.depth,
-                        }
-                    )
-                elif isinstance(event, Usage):
-                    usage.prompt_tokens += event.prompt_tokens
-                    usage.completion_tokens += event.completion_tokens
-                    usage.total_tokens += event.total_tokens
-                    _emit(
-                        {
-                            "type": "usage",
-                            "prompt_tokens": event.prompt_tokens,
-                            "completion_tokens": event.completion_tokens,
-                            "total_tokens": event.total_tokens,
-                            "depth": event.depth,
-                        }
-                    )
-        except Exception as e:  # we never crash the turn: we report it as text
-            err = f"Error running the agent: {e}"
-            _on_loop(_safe(on_start_chunking))
-            _on_loop(_safe(on_chunk, err))
-            _on_loop(_safe(on_finish_chunking, err))
-            session.add_assistant(err, [])
-
-    await asyncio.to_thread(drive)
-
-    final = session.last_assistant_text() or "(no response)"
-    return _final_messages(session, final), usage
+    bridge = _Bridge(
+        asyncio.get_running_loop(),
+        Event(),
+        TokenUsage(),
+        on_chunk,
+        on_tool_call,
+        on_start_chunking,
+        on_finish_chunking,
+        on_event,
+        check_access,
+    )
+    try:
+        await asyncio.to_thread(_drive, container_obj, session, bridge)
+    finally:
+        bridge.stop()
+    return _final_messages(session, "(no response)"), bridge.usage

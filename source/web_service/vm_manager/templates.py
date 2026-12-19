@@ -1,3 +1,5 @@
+from django.utils import timezone
+
 from .models import Container, FileTemplate
 from .vm_client import VMServiceClient, VMUploadFiles, VMFile
 
@@ -50,10 +52,21 @@ def first_start_of_container(instance: Container):
     if instance.status != "running":
         return
 
-    instance.first_start = False
     default_template = FileTemplate.objects.filter(slug="default").first()
     if not default_template:
         return
 
-    _ = apply_template(instance, default_template, clean=False)
-    instance.save()
+    # Claim before sending files. A concurrent connection must not seed twice
+    # or save a stale snapshot of another lifecycle operation.
+    claimed = Container.objects.filter(
+        Container.unexpired(timezone.now()),
+        pk=instance.pk,
+        first_start=True,
+        status="running",
+        delete_requested_at__isnull=True,
+        user_id=instance.user_id,
+    ).update(first_start=False)
+    if not claimed:
+        return
+    instance.first_start = False
+    apply_template(instance, default_template, clean=False)

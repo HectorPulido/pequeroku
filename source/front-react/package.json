@@ -11,6 +11,7 @@
     "dev": "vite",
     "dev:mock": "vite --mode mock",
     "test:e2e": "node e2e/console-resize.mjs",
+    "test:production": "node e2e/production.mjs",
     "build": "pnpm run build:ts && pnpm run build:vite",
     "build:ts": "tsc -b",
     "build:vite": "vite build",

@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 import settings
 
@@ -33,7 +34,6 @@ def make_overlay(base_image: str, overlay: str, disk_gib: int) -> None:
     its PARTUUID) is truncated and the guest can't boot ("PARTUUID ... does not
     exist"). Larger is fine — the extra space stays unallocated until growpart.
     """
-    print("Creating the overlay with: ", base_image, overlay, disk_gib)
     if os.path.exists(overlay):
         return
 
@@ -47,6 +47,7 @@ def make_overlay(base_image: str, overlay: str, disk_gib: int) -> None:
         )
         size_bytes = backing_bytes
 
+    pending = Path(overlay + ".new")
     args = [
         "qemu-img",
         "create",
@@ -56,40 +57,42 @@ def make_overlay(base_image: str, overlay: str, disk_gib: int) -> None:
         "qcow2",
         "-b",
         base_image,
-        overlay,
+        str(pending),
         str(size_bytes),
     ]
-    print(args)
-
     try:
-        _ = subprocess.run(
-            args,
-            check=True,
-        )
-    except subprocess.CalledProcessError as e:
-        print("Command failed with error:", e)
+        subprocess.run(args, check=True)
+        pending.replace(overlay)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def _build_iso(output: Path, ud: Path, md: Path) -> None:
+    cloud_localds = shutil.which("cloud-localds")
+    if cloud_localds:
+        subprocess.run([cloud_localds, output, ud, md], check=True)
+        return
+    geniso = shutil.which("genisoimage") or shutil.which("mkisofs")
+    if not geniso:
+        raise FileNotFoundError("Install cloud-localds, genisoimage or mkisofs")
+    subprocess.run(
+        [geniso, "-output", output, "-volid", "cidata", "-joliet", "-rock", ud, md],
+        check=True,
+    )
 
 
 def make_seed_iso(seed_iso: str, user: str, pubkey_path: str, instance_id: str) -> None:
-    """
-    Create (or reuse) a cloud-init seed ISO with user+root SSH access and Docker setup.
-
-    NOTE: This intentionally preserves the original behavior, including:
-      - Spec hash based on (user, pubkey contents)
-      - Inline use of settings.VM_SSH_USER inside cloud-config
-      - Same packages and runcmd steps (root login allowed; /app perms 0777)
-    """
-    print("Creating the seed iso: ", seed_iso, user, pubkey_path, instance_id)
-    spec_path = seed_iso + ".spec"
+    """Reuse the original spec format. Only a completed ISO can be cached."""
+    iso = Path(seed_iso)
+    spec = Path(seed_iso + ".spec")
     want = spec_hash(user, pubkey_path)
-
-    if os.path.exists(seed_iso) and os.path.exists(spec_path):
-        if open(spec_path, encoding="utf-8").read().strip() == want:
-            print("Already exist the seed_iso")
-            return
-
-    assert os.path.exists(pubkey_path), f"No existe {pubkey_path}"
-    pubkey = open(pubkey_path, encoding="utf-8").read().strip()
+    if (
+        iso.is_file()
+        and spec.is_file()
+        and spec.read_text(encoding="utf-8").strip() == want
+    ):
+        return
+    pubkey = Path(pubkey_path).read_text(encoding="utf-8").strip()
 
     user_data = f"""#cloud-config
 disable_root: false
@@ -118,34 +121,19 @@ write_files:
     meta_data = f"""instance-id: {instance_id}
 local-hostname: {instance_id}
 """
-    print("Writting spec")
-    open(spec_path, "w", encoding="utf-8").write(want)
+    ud = iso.parent / "user-data"
+    md = iso.parent / "meta-data"
+    ud.write_text(user_data, encoding="utf-8")
+    md.write_text(meta_data, encoding="utf-8")
 
-    wd = os.path.dirname(seed_iso)
-    ud = os.path.join(wd, "user-data")
-    md = os.path.join(wd, "meta-data")
-    print("writting user_data")
-    open(ud, "w", encoding="utf-8").write(user_data)
-    print("writting metadata")
-    open(md, "w", encoding="utf-8").write(meta_data)
-
-    cloud_localds = shutil.which("cloud-localds")
-    geniso = shutil.which("genisoimage") or shutil.which("mkisofs")
-    if cloud_localds:
-        print("Using cloud localds")
-        _ = subprocess.run([cloud_localds, seed_iso, ud, md], check=True)
-    else:
-        print("Using geniso image")
-        input_data = [
-            geniso,
-            "-output",
-            seed_iso,
-            "-volid",
-            "cidata",
-            "-joliet",
-            "-rock",
-            ud,
-            md,
-        ]
-        # pyrefly: ignore  # no-matching-overload
-        subprocess.run(input_data, check=True)
+    pending = Path(seed_iso + ".new")
+    pending.unlink(missing_ok=True)
+    try:
+        _build_iso(pending, ud, md)
+        # Invalidate the previous hash first, even if the process is interrupted
+        # between replacing the ISO and publishing the new hash.
+        spec.unlink(missing_ok=True)
+        pending.replace(iso)
+        spec.write_text(want, encoding="utf-8")
+    finally:
+        pending.unlink(missing_ok=True)

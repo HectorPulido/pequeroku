@@ -1,4 +1,5 @@
 import types
+from unittest.mock import Mock
 import pytest
 
 import models
@@ -48,7 +49,7 @@ class FakeSSHClient:
     def set_missing_host_key_policy(self, policy):
         self._policy = policy
 
-    def connect(self, hostname, port, username, pkey, look_for_keys):
+    def connect(self, hostname, port, username, pkey, look_for_keys, **timeouts):
         self.connected = True
         self.connect_args = {
             "hostname": hostname,
@@ -80,7 +81,9 @@ class FakeSSHClient:
 @pytest.fixture(autouse=True)
 def reset_cache(monkeypatch):
     # Reset cache per test to isolate
-    monkeypatch.setattr(sc, "cache_data", {})
+    cache = {}
+    monkeypatch.setattr(sc, "cache_data", cache)
+    return cache
 
 
 @pytest.fixture
@@ -136,11 +139,11 @@ def test_cache_generate_by_id(monkeypatch, fake_paramiko):
     assert cli.channels_created == 1
 
 
-def test_cache_reuse_when_valid(monkeypatch, fake_paramiko):
+def test_cache_reuse_when_valid(reset_cache, monkeypatch, fake_paramiko):
     # Preload cache with valid entries
     cli = FakeSSHClient()
     sftp = FakeSFTPClient()
-    sc.cache_data["id1"] = {"cli": cli, "sftp": sftp}
+    reset_cache["id1"] = {"cli": cli, "sftp": sftp}
 
     # If generator is called, raise to detect unexpected regeneration
     def _unexpected(*args, **kwargs):
@@ -155,71 +158,21 @@ def test_cache_reuse_when_valid(monkeypatch, fake_paramiko):
     assert cli.exec_calls == []
 
 
-def test_cache_regenerate_when_missing_cli(monkeypatch, fake_paramiko):
-    # Missing 'cli' should force regeneration
-    sc.cache_data["id2"] = {"sftp": FakeSFTPClient()}
-
-    called = {"times": 0}
-
-    def _generator(container_id, ssh_port, ssh_user):
-        called["times"] += 1
-        c = FakeSSHClient()
-        s = c.open_sftp()
-        ch = c.invoke_shell(width=120, height=32)
-        ch.settimeout(0.0)
-        sc.cache_data[container_id] = {"cli": c, "sftp": s, "chan": ch}
-        return c, s, ch
-
-    monkeypatch.setattr(sc, "_generate_ssh_and_sftp_by_id", _generator, raising=True)
-    data = sc.cache_ssh_and_sftp_by_id("id2", 2222, "root")
-    assert called["times"] == 1
-    assert isinstance(data["cli"], FakeSSHClient)
+@pytest.mark.parametrize("failure", ["cli", "sftp", "inactive"])
+def test_cache_regeneration_closes_old_client(reset_cache, fake_paramiko, failure):
+    previous = FakeSSHClient()
+    previous.connected = True
+    previous._transport.active = failure != "inactive"
+    entry = {"cli": previous, "sftp": FakeSFTPClient()}
+    if failure in entry:
+        del entry[failure]
+    reset_cache["vm"] = entry
+    data = sc.cache_ssh_and_sftp_by_id("vm", 2222, "root")
+    assert data["cli"] is not previous
     assert isinstance(data["sftp"], FakeSFTPClient)
     assert isinstance(data["chan"], FakeChannel)
-
-
-def test_cache_regenerate_when_missing_sftp(monkeypatch, fake_paramiko):
-    sc.cache_data["id3"] = {"cli": FakeSSHClient()}
-
-    called = {"times": 0}
-
-    def _generator(container_id, ssh_port, ssh_user):
-        called["times"] += 1
-        c = FakeSSHClient()
-        s = c.open_sftp()
-        ch = c.invoke_shell(width=120, height=32)
-        ch.settimeout(0.0)
-        sc.cache_data[container_id] = {"cli": c, "sftp": s, "chan": ch}
-        return c, s, ch
-
-    monkeypatch.setattr(sc, "_generate_ssh_and_sftp_by_id", _generator, raising=True)
-    data = sc.cache_ssh_and_sftp_by_id("id3", 2222, "root")
-    assert called["times"] == 1
-    assert isinstance(data["cli"], FakeSSHClient)
-    assert isinstance(data["sftp"], FakeSFTPClient)
-
-
-def test_cache_regenerate_when_transport_inactive(monkeypatch, fake_paramiko):
-    bad_cli = FakeSSHClient()
-    bad_cli._transport = FakeTransport(active=False)
-    sc.cache_data["id4"] = {"cli": bad_cli, "sftp": FakeSFTPClient()}
-
-    called = {"times": 0}
-
-    def _generator(container_id, ssh_port, ssh_user):
-        called["times"] += 1
-        c = FakeSSHClient()
-        s = c.open_sftp()
-        ch = c.invoke_shell(width=120, height=32)
-        ch.settimeout(0.0)
-        sc.cache_data[container_id] = {"cli": c, "sftp": s, "chan": ch}
-        return c, s, ch
-
-    monkeypatch.setattr(sc, "_generate_ssh_and_sftp_by_id", _generator, raising=True)
-    data = sc.cache_ssh_and_sftp_by_id("id4", 22, "root")
-    assert called["times"] == 1
-    assert isinstance(data["cli"], FakeSSHClient)
-    assert data["cli"] is not bad_cli  # replaced
+    if failure != "cli":
+        assert not previous.connected
 
 
 def test_open_helpers_and_generate_console(monkeypatch, fake_paramiko, vm_record):
@@ -271,79 +224,58 @@ def test_console_rejects_unverified_peer_before_opening_shell(monkeypatch, vm_re
 def test_exec_and_close_status_returns_exit_code():
     """exec_and_close_status drains stdout/stderr, returns the exit code, closes."""
 
-    class _Chan:
-        def __init__(self, code):
-            self._code = code
-            self.closed = False
-            self.timeout = None
-
-        def settimeout(self, t):
-            self.timeout = t
-
-        def recv_exit_status(self):
-            return self._code
-
-        def close(self):
-            self.closed = True
-
-    class _File:
-        def __init__(self, data, chan):
-            self._data = data
-            self.channel = chan
-
-        def read(self):
-            return self._data
-
-    class _Cli:
-        def __init__(self, code):
-            self._chan = _Chan(code)
-
-        def exec_command(self, command):
-            chan = self._chan
-            return None, _File(b"out", chan), _File(b"err", chan)
-
-    cli = _Cli(7)
-    out, err, code = sc.exec_and_close_status(cli, "false", timeout=3)
-    assert out == b"out"
-    assert err == b"err"
-    assert code == 7
-    assert cli._chan.closed is True
-    assert cli._chan.timeout == 3
+    cli = Mock()
+    stdout, stderr = Mock(), Mock()
+    stdout.read.return_value, stderr.read.return_value = b"out", b"err"
+    stdout.channel.recv_exit_status.return_value = 7
+    cli.exec_command.return_value = None, stdout, stderr
+    assert sc.exec_and_close_status(cli, "false", timeout=3) == (b"out", b"err", 7)
+    stdout.channel.close.assert_called_once()
+    stdout.channel.settimeout.assert_called_once_with(3)
+    stdout.channel.recv_exit_status.side_effect = OSError()
+    assert sc.exec_and_close_status(cli, "noop")[-1] == -1
+    assert stdout.channel.close.call_count == 2
 
 
-def test_exec_and_close_status_falls_back_on_missing_status():
-    """If the channel can't report a status, code falls back to -1 (no raise)."""
-
-    class _Chan:
-        def settimeout(self, t):
-            pass
-
-        def close(self):
-            pass
-
-    class _File:
-        def __init__(self, data):
-            self._data = data
-            self.channel = _Chan()
-
-        def read(self):
-            return self._data
-
-    class _Cli:
-        def exec_command(self, command):
-            return None, _File(b""), _File(b"")
-
-    out, err, code = sc.exec_and_close_status(_Cli(), "noop")
-    assert code == -1
-
-
-def test_clear_cache_and_clear_all(monkeypatch, fake_paramiko):
+def test_clear_cache_and_clear_all(reset_cache, monkeypatch, fake_paramiko):
     # Populate some entries
-    sc.cache_data["x"] = {"cli": FakeSSHClient(), "sftp": FakeSFTPClient()}
-    sc.cache_data["y"] = {"cli": FakeSSHClient(), "sftp": FakeSFTPClient()}
+    reset_cache["x"] = {"cli": FakeSSHClient(), "sftp": FakeSFTPClient()}
+    reset_cache["y"] = {"cli": FakeSSHClient(), "sftp": FakeSFTPClient()}
 
     sc.clear_cache("x")
-    assert sc.cache_data.get("x") == {}
+    assert "x" not in sc.cache_data
 
     sc.clear_all_cache()
     assert sc.cache_data == {}
+
+
+def test_console_retries_only_early_disconnect(monkeypatch, vm_record):
+    first, second = Mock(), Mock()
+    first.connect.side_effect = sc.paramiko.SSHException(
+        "Error reading SSH protocol banner"
+    )
+    clients = Mock(side_effect=[first, second])
+    monkeypatch.setattr(sc.paramiko, "SSHClient", clients)
+    monkeypatch.setattr(sc, "load_pkey", Mock())
+    monkeypatch.setattr(sc.time, "sleep", Mock())
+    verify = Mock()
+    monkeypatch.setattr(sc, "assert_vm_identity", verify)
+    cli, _ = sc.generate_console(vm_record)
+    assert cli is second
+    first.close.assert_called_once()
+    first.invoke_shell.assert_not_called()
+    verify.assert_called_once_with(second, vm_record.workdir)
+    second.invoke_shell.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", [sc.paramiko.AuthenticationException(), EOFError()])
+def test_handshake_retries_at_most_once_and_never_on_bad_credentials(
+    monkeypatch, failure
+):
+    attempt = Mock(side_effect=failure)
+    monkeypatch.setattr(sc, "_handshake", attempt)
+    monkeypatch.setattr(sc, "load_pkey", Mock())
+    monkeypatch.setattr(sc.time, "sleep", Mock())
+    with pytest.raises(type(failure)):
+        sc._connect(2222, "root")
+    assert attempt.call_count == (2 if isinstance(failure, EOFError) else 1)

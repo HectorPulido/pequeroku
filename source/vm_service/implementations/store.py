@@ -1,8 +1,16 @@
 import json
-import time
 import socket
+import time
+from concurrent.futures import ThreadPoolExecutor
+
 from redis.client import Redis
-from models import VMState, VMRecord
+
+from models import VMRecord, VMState
+
+
+# Shared across simultaneous list requests. Individual actions always probe directly.
+_PROBES = ThreadPoolExecutor(max_workers=8, thread_name_prefix="vm-status")
+_BATCH_SIZE = 100
 
 
 class RedisStore:
@@ -43,6 +51,8 @@ class RedisStore:
             "ssh_user": vm.ssh_user,
             "key_ref": vm.key_ref,
             "error_reason": vm.error_reason,
+            "booted_at": float(vm.booted_at),
+            "ssh_ready_at": vm.ssh_ready_at,
             "created_at": float(vm.created_at),
             "updated_at": float(vm.updated_at),
         }
@@ -76,6 +86,12 @@ class RedisStore:
                 if d.get("error_reason") in (None, "")
                 else str(d.get("error_reason"))
             ),
+            booted_at=float(str(d.get("booted_at") or d["created_at"])),
+            ssh_ready_at=(
+                float(str(d["ssh_ready_at"]))
+                if d.get("ssh_ready_at") is not None
+                else None
+            ),
             created_at=float(str(d["created_at"])),
             updated_at=float(str(d["updated_at"])),
         )
@@ -97,9 +113,11 @@ class RedisStore:
             and vm.ssh_port is not None
             and not self._ssh_alive(vm.ssh_port)
         ):
-            self.set_status(
-                vm, VMState.stopped, error_reason="reconciled: ssh port not reachable"
-            )
+            # Return an observation only. A slow probe must never write a stale
+            # snapshot over a newer start, stop, or deletion.
+            vm.state = VMState.stopped
+            vm.ssh_port = None
+            vm.error_reason = "reconciled: ssh port not reachable"
         return vm
 
     # ---- API compatible ----
@@ -112,46 +130,63 @@ class RedisStore:
         p.sadd(self.ids_key, vm.id)
         p.execute()
 
-    def get(self, vm_id: str):
-        s = self.r.get(self._key(vm_id))
-        if s is None:
-            raise KeyError(vm_id)
-        # pyrefly: ignore  # bad-argument-type
-        vm = self._from_dict(json.loads(s))
-        return self._reconcile(vm)
+    def _decode(self, vm_id: str, raw: object) -> VMRecord:
+        # Only a missing Redis key means "not found". A malformed record must
+        # never cause ensure() to reconstruct a VM or select a different VM.
+        if not isinstance(raw, (str, bytes)):
+            raise ValueError("Unexpected VM record type")
+        try:
+            vm = self._from_dict(json.loads(raw))
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Unreadable VM record") from exc
+        if vm.id != vm_id:
+            raise ValueError("VM record does not match its key")
+        return vm
 
-    def all(self) -> dict[str, "VMRecord"]:
-        ids = self.r.smembers(self.ids_key)
-        if not ids:
-            return {}
-        p = self.r.pipeline()
+    def get(self, vm_id: str) -> VMRecord:
+        raw = self.r.get(self._key(vm_id))
+        if raw is None:
+            raise KeyError(vm_id)
+        return self._reconcile(self._decode(vm_id, raw))
+
+    def get_many(
+        self, ids: list[str], *, skip_invalid: bool = False
+    ) -> dict[str, VMRecord]:
+        """Read each requested VM once. Missing records stay absent."""
+        ordered = list(dict.fromkeys(ids))
+        result: dict[str, VMRecord] = {}
+        for start in range(0, len(ordered), _BATCH_SIZE):
+            batch = ordered[start : start + _BATCH_SIZE]
+            pipeline = self.r.pipeline()
+            for vm_id in batch:
+                pipeline.get(self._key(vm_id))
+            live = []
+            for vm_id, raw in zip(batch, pipeline.execute(), strict=True):
+                if raw is None:
+                    continue
+                try:
+                    vm = self._decode(vm_id, raw)
+                except ValueError:
+                    if skip_invalid:
+                        continue
+                    raise
+                result[vm_id] = vm
+                if vm.state == VMState.running and vm.ssh_port is not None:
+                    live.append(vm)
+            # Each probe only mutates its own in-memory observation, never Redis.
+            if len(live) == 1:
+                self._reconcile(live[0])
+            elif live:
+                list(_PROBES.map(self._reconcile, live))
+        return result
+
+    def all(self) -> dict[str, VMRecord]:
         # pyrefly: ignore  # no-matching-overload
-        ordered = sorted(ids)
-        for i in ordered:
-            p.get(self._key(i))
-        vals = p.execute()
-        out: dict[str, "VMRecord"] = {}
-        for i, s in zip(ordered, vals):
-            if not s:
-                continue
-            try:
-                vm = self._from_dict(json.loads(s))
-                out[i] = self._reconcile(vm)
-            except Exception:
-                continue
-        return out
+        ids = sorted(self.r.smembers(self.ids_key))
+        return self.get_many(ids, skip_invalid=True)
 
     def reconcile_all(self) -> int:
-        """Call this when service start to autohealth the catalog..."""
-        cnt = 0
-        # pyrefly: ignore  # no-matching-overload
-        for vid in list(self.r.smembers(self.ids_key)):
-            try:
-                _ = self.get(vid)
-                cnt += 1
-            except KeyError:
-                continue
-        return cnt
+        return len(self.all())
 
     def set_status(
         self,

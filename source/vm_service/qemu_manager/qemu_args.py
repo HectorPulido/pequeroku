@@ -7,6 +7,11 @@ import subprocess
 import settings
 
 
+def _user_network(port: int) -> str:
+    restrict = ",restrict=on" if settings.VM_NETWORK == "offline" else ""
+    return f"user,id=n0{restrict},hostfwd=tcp:127.0.0.1:{port}-:22"
+
+
 def _first_existing(paths: list[str]) -> str | None:
     """Return the first path that exists from a list of candidates."""
     for p in paths:
@@ -151,7 +156,7 @@ def _no_kvm(
         "-serial",
         f"file:{console_log}",
         "-netdev",
-        f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:22",
+        _user_network(port),
         "-device",
         "virtio-net-device,netdev=n0",
         "-drive",
@@ -208,7 +213,7 @@ def _kvm(
         "-nodefaults",
         "-no-user-config",
         "-netdev",
-        f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:22",
+        _user_network(port),
         "-device",
         "virtio-net-device,netdev=n0",
         "-device",
@@ -261,7 +266,7 @@ def _hvf(
         "-serial",
         f"file:{console_log}",
         "-netdev",
-        f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:22",
+        _user_network(port),
         "-device",
         "virtio-net-device,netdev=n0",
         "-drive",
@@ -385,7 +390,7 @@ def vm_qemu_x86_args(
         "-device",
         "virtio-net-pci,netdev=n0",
         "-netdev",
-        f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:22",
+        _user_network(port),
         "-device",
         "virtio-rng-pci",
         "-drive",

@@ -72,11 +72,9 @@ export const useTerminals = (containerId: string) => {
 	);
 
 	const setTabs = useCallback((updater: (prev: TerminalTab[]) => TerminalTab[]) => {
-		setTerminalTabs((prev) => {
-			const next = updater(prev);
-			tabsRef.current = next;
-			return next;
-		});
+		const next = updater(tabsRef.current);
+		tabsRef.current = next;
+		setTerminalTabs(next);
 	}, []);
 
 	const focusTab = useCallback((id: string | null) => {
@@ -101,22 +99,7 @@ export const useTerminals = (containerId: string) => {
 		(id: string) => {
 			setTabs((prev) => {
 				const tab = prev.find((entry) => entry.id === id);
-				if (tab) {
-					try {
-						tab.resizeObserver?.disconnect();
-					} catch (error) {
-						console.error("terminal resize observer disconnect failed", error);
-					}
-					tab.resizeObserver = null;
-					try {
-						tab.fitAddon?.dispose();
-					} catch (error) {
-						console.error("terminal fit addon dispose failed", error);
-					}
-					tab.fitAddon = null;
-					tab.terminal?.dispose();
-					tab.service?.close();
-				}
+				if (tab) disposeTabs([tab]);
 				const nextTabs = prev.filter((entry) => entry.id !== id);
 				if (activeIdRef.current === id) {
 					focusTab(nextTabs[nextTabs.length - 1]?.id ?? nextTabs[0]?.id ?? null);
@@ -124,59 +107,28 @@ export const useTerminals = (containerId: string) => {
 				return nextTabs;
 			});
 		},
-		[focusTab, setTabs],
+		[disposeTabs, focusTab, setTabs],
 	);
 
 	useEffect(() => {
-		activeIdRef.current = activeTerminalId;
-	}, [activeTerminalId]);
-
-	useEffect(() => {
+		let cancelled = false;
+		queueMicrotask(() => {
+			if (!cancelled && !tabsRef.current.length) handleNewTerminal();
+		});
 		return () => {
+			cancelled = true;
 			disposeTabs(tabsRef.current);
 			tabsRef.current = [];
 			lastCreatedIdRef.current = null;
+			activeIdRef.current = null;
 		};
-	}, [disposeTabs]);
-
-	// biome-ignore lint/correctness/useExhaustiveDependencies: we must tear down terminals whenever the container id changes.
-	useEffect(() => {
-		if (tabsRef.current.length > 0) {
-			disposeTabs(tabsRef.current);
-			tabsRef.current = [];
-		}
-		setTerminalTabs([]);
-		focusTab(null);
-		lastCreatedIdRef.current = null;
-	}, [containerId, disposeTabs, focusTab]);
-
-	useEffect(() => {
-		if (!tabsRef.current.length) {
-			handleNewTerminal();
-		}
-	}, [handleNewTerminal]);
-
-	const waitForConnection = useCallback(
-		async (service: TerminalTab["service"] | undefined | null) => {
-			if (!service) return false;
-			if (service.hasConnection?.()) return true;
-			for (let attempt = 0; attempt < 20; attempt += 1) {
-				await new Promise((resolve) => setTimeout(resolve, 100));
-				if (service.hasConnection?.()) {
-					return true;
-				}
-			}
-			return service.hasConnection?.() ?? false;
-		},
-		[],
-	);
+	}, [disposeTabs, handleNewTerminal]);
 
 	const sendToActive = useCallback(
 		async (input: string) => {
 			const payload = input.endsWith("\r") ? input : `${input}\r`;
 			if (!tabsRef.current.length) {
 				handleNewTerminal();
-				await new Promise((resolve) => setTimeout(resolve, 0));
 			}
 
 			let activeId = activeIdRef.current;
@@ -189,13 +141,14 @@ export const useTerminals = (containerId: string) => {
 			const tab = tabsRef.current.find((entry) => entry.id === activeId);
 			if (!tab?.service) return false;
 
-			const ready = await waitForConnection(tab.service);
-			if (!ready) {
-				return false;
-			}
-
 			try {
-				tab.service.send(payload);
+				await tab.service.waitOpen();
+				if (
+					activeIdRef.current !== tab.id ||
+					!tabsRef.current.includes(tab) ||
+					!tab.service.send(payload)
+				)
+					return false;
 				tab.terminal?.focus();
 				return true;
 			} catch (error) {
@@ -203,7 +156,7 @@ export const useTerminals = (containerId: string) => {
 				return false;
 			}
 		},
-		[focusTab, handleNewTerminal, waitForConnection],
+		[focusTab, handleNewTerminal],
 	);
 
 	const clearTerminal = useCallback((id: string | null) => {

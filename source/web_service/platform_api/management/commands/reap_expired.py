@@ -1,8 +1,8 @@
 """Destroy containers whose TTL (``expires_at``) has passed.
 
 The safety net behind ephemeral runs and ``ttl_seconds`` containers: even if a run
-worker dies mid-lifecycle, the VM it booted is reaped here, so nothing orphans.
-Warm-pool VMs (``expires_at`` null) are never touched.
+worker dies mid-lifecycle, the VM it booted is reaped here. Also retries pending
+deletes, including retired pool instances with no TTL.
 """
 
 from __future__ import annotations
@@ -12,6 +12,8 @@ import time
 from django.core.management.base import BaseCommand
 from django.db import close_old_connections
 from django.utils import timezone
+from django.db.models import Q
+from vm_manager import lifecycle
 
 from vm_manager.models import Container
 from vm_manager.vm_client import VMServiceClient
@@ -26,21 +28,14 @@ class Command(BaseCommand):
 
     def run_once(self) -> int:
         now = timezone.now()
-        expired = list(
-            Container.objects.filter(expires_at__lt=now).select_related("node")
-        )
+        due = Container.objects.filter(
+            Q(expires_at__lte=now) | Q(delete_requested_at__isnull=False),
+            lifecycle.available(now),
+        ).select_related("node")
         reaped = 0
-        for c in expired:
-            try:
-                VMServiceClient(c.node).delete_vm(c.container_id)
-            except Exception:
-                # Drop the row regardless; a leaked VM is cleaned by reconcile.
-                pass
-            try:
-                c.delete()
+        for c in due.iterator(chunk_size=100):
+            if lifecycle.destroy(c, VMServiceClient(c.node), expired=True):
                 reaped += 1
-            except Exception:  # pragma: no cover - defensive
-                pass
         return reaped
 
     def handle(self, *args, **options):

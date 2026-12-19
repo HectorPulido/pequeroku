@@ -1,5 +1,6 @@
 import type React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { preferences } from "@/lib/preferences";
 
 type ResizablePanelProps = {
 	children: React.ReactNode;
@@ -16,8 +17,9 @@ const clamp = (value: number, min: number, max: number) => Math.max(min, Math.mi
 
 const readInitialWidth = (storageKey: string, fallback: number) => {
 	if (typeof window === "undefined") return fallback;
-	const savedWidth = window.localStorage.getItem(storageKey);
-	return savedWidth ? parseInt(savedWidth, 10) : fallback;
+	const savedWidth = preferences.getItem(storageKey);
+	const width = Number(savedWidth);
+	return Number.isFinite(width) && width > 0 ? width : fallback;
 };
 
 const ResizablePanel: React.FC<ResizablePanelProps> = ({
@@ -30,7 +32,9 @@ const ResizablePanel: React.FC<ResizablePanelProps> = ({
 	isCollapsed,
 	onResize,
 }) => {
-	const [width, setWidth] = useState(() => readInitialWidth(storageKey, defaultWidth));
+	const [width, setWidth] = useState(() =>
+		clamp(readInitialWidth(storageKey, defaultWidth), minWidth, maxWidth),
+	);
 	const [isResizing, setIsResizing] = useState(false);
 	const panelRef = useRef<HTMLDivElement>(null);
 	const dragSnapshot = useRef<{ startX: number; startWidth: number }>({
@@ -54,7 +58,7 @@ const ResizablePanel: React.FC<ResizablePanelProps> = ({
 		if (!isResizing) return;
 		setIsResizing(false);
 		if (typeof window !== "undefined") {
-			window.localStorage.setItem(storageKey, String(width));
+			preferences.setItem(storageKey, String(width));
 		}
 	}, [isResizing, storageKey, width]);
 
@@ -112,7 +116,7 @@ const ResizablePanel: React.FC<ResizablePanelProps> = ({
 					setWidth(defaultWidth);
 					onResize?.(defaultWidth);
 					if (typeof window !== "undefined") {
-						window.localStorage.setItem(storageKey, String(defaultWidth));
+						preferences.setItem(storageKey, String(defaultWidth));
 					}
 				}}
 				onKeyDown={(event) => {
@@ -121,7 +125,7 @@ const ResizablePanel: React.FC<ResizablePanelProps> = ({
 						setWidth(defaultWidth);
 						onResize?.(defaultWidth);
 						if (typeof window !== "undefined") {
-							window.localStorage.setItem(storageKey, String(defaultWidth));
+							preferences.setItem(storageKey, String(defaultWidth));
 						}
 						event.preventDefault();
 						return;
@@ -139,7 +143,7 @@ const ResizablePanel: React.FC<ResizablePanelProps> = ({
 						setWidth(nextWidth);
 						onResize?.(nextWidth);
 						if (typeof window !== "undefined") {
-							window.localStorage.setItem(storageKey, String(nextWidth));
+							preferences.setItem(storageKey, String(nextWidth));
 						}
 						event.preventDefault();
 					}

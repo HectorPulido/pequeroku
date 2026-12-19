@@ -8,11 +8,11 @@ handle to poll) and the ``run_worker`` command executes it.
 
 from __future__ import annotations
 
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.response import Response
 
 from vm_manager import orchestration
-from vm_manager.models import ContainerType
 
 from . import idempotency, runs
 from .errors import APIError
@@ -24,26 +24,6 @@ from .views import PlatformViewSet
 class RunViewSet(PlatformViewSet):
     def required_scope(self) -> str:
         return APIKey.SCOPE_EXEC if self.action == "create" else APIKey.SCOPE_READ
-
-    def _resolve_type(self, quota, value) -> ContainerType:
-        if value is None:
-            # Default to the cheapest type the user is allowed to use.
-            ct = quota.allowed_types.order_by("credits_cost").first()
-            if ct is None:
-                raise APIError(
-                    "type_not_allowed", "Your quota has no allowed container types"
-                )
-            return ct
-        try:
-            return ContainerType.objects.get(pk=int(value))
-        except (ValueError, TypeError, ContainerType.DoesNotExist):
-            pass
-        ct = quota.allowed_types.filter(container_type_name=str(value)).first()
-        if ct is None:
-            ct = ContainerType.objects.filter(container_type_name=str(value)).first()
-        if ct is None:
-            raise APIError("invalid_request", f"Unknown container type '{value}'")
-        return ct
 
     def create(self, request):
         cache_key, cached = idempotency.lookup(request, "runs")
@@ -72,6 +52,7 @@ class RunViewSet(PlatformViewSet):
         if not quota.can_create_container(container_type=ct):
             raise APIError("quota_exceeded", "Not enough credits to start this run")
 
+        idempotency.claim(cache_key, timeout=d["timeout_seconds"] + 300)
         run = Run.objects.create(
             user=request.user,
             api_key=request.auth if hasattr(request.auth, "pk") else None,
@@ -80,6 +61,8 @@ class RunViewSet(PlatformViewSet):
             files=d.get("files") or [],
             timeout_seconds=d["timeout_seconds"],
             is_async=d["is_async"],
+            status=Run.Status.PENDING if d["is_async"] else Run.Status.RUNNING,
+            started_at=None if d["is_async"] else timezone.now(),
         )
 
         if run.is_async:
@@ -87,7 +70,7 @@ class RunViewSet(PlatformViewSet):
             idempotency.store(cache_key, status.HTTP_202_ACCEPTED, out)
             return Response(out, status=status.HTTP_202_ACCEPTED)
 
-        runs.execute_run(run)
+        runs.execute_claimed(run)
         out = RunSerializer(run).data
         idempotency.store(cache_key, status.HTTP_200_OK, out)
         return Response(out, status=status.HTTP_200_OK)

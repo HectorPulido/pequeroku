@@ -52,14 +52,17 @@ def validate_public_url(url):
 
 
 class _PublicHTTPAdapter(HTTPAdapter):
-    def send(self, request, **kwargs):
+    def send(self, request, *args, **kwargs):
         # Keep our wire-level Host override out of Requests' redirect/cookie state.
-        return super().send(request.copy(), **kwargs)
+        return super().send(request.copy(), *args, **kwargs)
 
     def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None):
         if proxies:
             raise requests.exceptions.InvalidURL("Proxies are disabled for public URLs")
         parts = validate_public_url(request.url)
+        hostname = parts.hostname
+        if not hostname:
+            raise requests.exceptions.InvalidURL("Missing host")
         host_params, pool_kwargs = self.build_connection_pool_key_attributes(
             request, verify, cert
         )
@@ -67,9 +70,7 @@ class _PublicHTTPAdapter(HTTPAdapter):
         try:
             addresses = [
                 ipaddress.ip_address(info[4][0])
-                for info in socket.getaddrinfo(
-                    parts.hostname, port, type=socket.SOCK_STREAM
-                )
+                for info in socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
             ]
         except (OSError, ValueError) as exc:
             raise requests.exceptions.ConnectionError(
@@ -83,8 +84,8 @@ class _PublicHTTPAdapter(HTTPAdapter):
         host_params["host"] = str(addresses[0])
         request.headers["Host"] = parts.netloc
         if parts.scheme == "https":
-            pool_kwargs["server_hostname"] = parts.hostname
-            pool_kwargs["assert_hostname"] = parts.hostname.rstrip(".")
+            pool_kwargs["server_hostname"] = hostname
+            pool_kwargs["assert_hostname"] = hostname.rstrip(".")
         return self.poolmanager.connection_from_host(
             **host_params, pool_kwargs=pool_kwargs
         )

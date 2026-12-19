@@ -1,4 +1,3 @@
-/** biome-ignore-all lint/suspicious/noTemplateCurlyInString: Not a template */
 import {
 	CloudDownload,
 	CloudUpload,
@@ -21,6 +20,7 @@ import FileTabs from "@/components/ide/FileTabs";
 import FileTree from "@/components/ide/FileTree";
 import GithubModal from "@/components/ide/GithubModal";
 import ResizablePanel from "@/components/ide/ResizablePanel";
+import { SearchPanel } from "@/components/ide/SearchPanel";
 import TemplatesModal from "@/components/ide/TemplatesModal";
 import TerminalPanel from "@/components/ide/TerminalPanel";
 import UploadModal from "@/components/ide/UploadModal";
@@ -29,20 +29,21 @@ import { ACTION_DELAYS } from "@/constants";
 import { useEditor } from "@/hooks/useEditor";
 import { useFileTree } from "@/hooks/useFileTree";
 import { useIsMobile } from "@/hooks/useIsMobile";
+import { useLastFile } from "@/hooks/useLastFile";
+import { useProjectRun } from "@/hooks/useProjectRun";
 import { useTerminals } from "@/hooks/useTerminals";
 import { alertStore } from "@/lib/alertStore";
+import { buildCloneCommand } from "@/lib/cloneCommand";
 import { detectLanguageFromPath } from "@/lib/langMap";
+import { preferences } from "@/lib/preferences";
 import { type Theme, themeManager } from "@/lib/theme";
 import {
 	applyTemplate,
 	buildDownloadUrl,
-	fetchRunConfig,
 	fetchTemplates,
 	uploadFile,
 } from "@/services/ide/actions";
-import FileSystemWebService, {
-	type FileSystemSearchResult,
-} from "@/services/ide/FileSystemWebService";
+import FileSystemWebService from "@/services/ide/FileSystemWebService";
 import type { FileNode } from "@/types/ide";
 import type { TemplateSummary } from "@/types/template";
 
@@ -76,47 +77,31 @@ const findNodeByPath = (nodes: FileNode[], target: string): FileNode | null => {
 	return null;
 };
 
-const escapeForDoubleQuotes = (value: string) => value.replace(/"/g, '\\"');
-
-const buildCloneCommand = (repo: string, basePath: string, clean: boolean) => {
-	const escapedRepo = escapeForDoubleQuotes(repo);
-	const sanitizedBase = basePath || "/";
-	const escapedBase = escapeForDoubleQuotes(sanitizedBase);
-	const baseCheck = "${X:-/}";
-	const baseSub = "${X#/}";
-	const cleanSegment = clean
-		? 'find /app -mindepth 1 -not -name "readme.txt" -not -name "config.json" -exec rm -rf {} +; '
-		: "";
-	const command = [
-		"bash -lc 'set -euo pipefail; ",
-		`REPO="${escapedRepo}"; `,
-		`X="${escapedBase}"; `,
-		'TMP="$(mktemp -d)"; ',
-		'git clone "$REPO" "$TMP/repo"; ',
-		"sudo mkdir -p /app; ",
-		cleanSegment,
-		'SRC="$TMP/repo"; ',
-		`[ "${baseCheck}" != "/" ] && SRC="$TMP/repo/${baseSub}"; `,
-		"shopt -s dotglob nullglob; ",
-		'mv "$SRC"/* /app/; ',
-		'rm -rf "$TMP"',
-	]
-		.filter(Boolean)
-		.join("");
-	return `${command}'`;
+type LayoutProps = { containerId: string; showHeader: boolean };
+const IDELayout = ({ containerId, showHeader }: LayoutProps) => {
+	const [service, setService] = useState<InstanceType<typeof FileSystemWebService> | null>(null);
+	useEffect(() => {
+		let files: InstanceType<typeof FileSystemWebService> | undefined;
+		let cancelled = false;
+		queueMicrotask(() => {
+			if (cancelled) return;
+			files = new FileSystemWebService(containerId);
+			setService(files);
+		});
+		return () => {
+			cancelled = true;
+			files?.close();
+		};
+	}, [containerId]);
+	return service ? (
+		<Workspace containerId={containerId} showHeader={showHeader} fileSystemService={service} />
+	) : null;
 };
-
-const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
+const Workspace = ({
 	containerId,
 	showHeader,
-}) => {
-	const fileSystemService = useMemo(() => new FileSystemWebService(containerId), [containerId]);
-	useEffect(() => {
-		return () => {
-			fileSystemService.close();
-		};
-	}, [fileSystemService]);
-
+	fileSystemService,
+}: LayoutProps & { fileSystemService: InstanceType<typeof FileSystemWebService> }) => {
 	const {
 		fileTree,
 		selectedFile,
@@ -136,7 +121,8 @@ const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
 		handleCloseTab,
 		handleTabChange,
 		saveActiveFile,
-	} = useEditor(containerId, fileSystemService);
+		editable,
+	} = useEditor(fileSystemService);
 	const {
 		terminalTabs,
 		activeTerminalId,
@@ -153,18 +139,20 @@ const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
 	const openAiStudio = useCallback(() => {
 		// Preserve the embedded mode: when the IDE is hosted inside the dashboard
 		// modal (showHeader=false) keep the chrome hidden in the AI view too.
+		if (
+			tabs.some((tab) => tab.isDirty) &&
+			!window.confirm("Discard unsaved edits and open AI studio?")
+		)
+			return;
 		const suffix = showHeader ? "" : "&showHeader=1";
 		navigate(`/ai?containerId=${containerId}${suffix}`);
-	}, [containerId, navigate, showHeader]);
+	}, [containerId, navigate, showHeader, tabs]);
 
 	const [sidebarState, setSidebarState] = useState<"open" | "collapsed">(() => {
 		if (typeof window === "undefined") {
 			return isMobile ? "collapsed" : "open";
 		}
-		const stored = window.localStorage.getItem(`ide:${containerId}:sidebar`) as
-			| "open"
-			| "collapsed"
-			| null;
+		const stored = preferences.getItem(`ide:${containerId}:sidebar`) as "open" | "collapsed" | null;
 		if (stored === "open" || stored === "collapsed") {
 			return stored;
 		}
@@ -172,9 +160,7 @@ const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
 	});
 	const [consoleState, setConsoleState] = useState<"open" | "collapsed">(() => {
 		if (typeof window === "undefined") return "open";
-		return (
-			(window.localStorage.getItem(`ide:${containerId}:console`) as "open" | "collapsed") ?? "open"
-		);
+		return (preferences.getItem(`ide:${containerId}:console`) as "open" | "collapsed") ?? "open";
 	});
 	const [showSearch, setShowSearch] = useState(false);
 	// Embedded browser panel (shared /browser page). `browserReloadKey` is bumped on
@@ -186,38 +172,22 @@ const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
 	const [isGithubModalOpen, setGithubModalOpen] = useState(false);
 	const [theme, setTheme] = useState<Theme>(() => themeManager.get());
 	const [cursor, setCursor] = useState<{ line: number; column: number }>({ line: 1, column: 1 });
-	const [searchPattern, setSearchPattern] = useState("");
-	const [searchInclude, setSearchInclude] = useState("");
-	const [searchExclude, setSearchExclude] = useState(".git,.venv");
-	const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
-	const [searchResults, setSearchResults] = useState<FileSystemSearchResult[]>([]);
-	const [searchLoading, setSearchLoading] = useState(false);
-	const [searchPerformed, setSearchPerformed] = useState(false);
-	const [runCommand, setRunCommand] = useState<string | null>(null);
-	const [runPort, setRunPort] = useState<number | null>(null);
-	const [runLoading, setRunLoading] = useState(false);
 	const [templates, setTemplates] = useState<TemplateSummary[]>([]);
 	const [templatesLoading, setTemplatesLoading] = useState(false);
 	const [templatesError, setTemplatesError] = useState<string | null>(null);
-	const initialFileLoadRef = useRef<string | null>(null);
-	const lastOpenedPathKey = useMemo(
-		() => (containerId ? `ide:${containerId}:last-file` : null),
-		[containerId],
+	const [reveal, setReveal] = useState<{ path: string; line: number } | null>(null);
+	useLastFile(
+		containerId,
+		openFile,
+		setSelectedFile,
+		tabs.find((tab) => tab.id === activeTab)?.path,
+		editable,
 	);
 
 	useEffect(() => {
 		if (!isMobile) return;
-		setSidebarState((prev) => {
-			if (prev === "collapsed") {
-				return prev;
-			}
-			try {
-				window.localStorage.setItem(`ide:${containerId}:sidebar`, "collapsed");
-			} catch {
-				/* ignore */
-			}
-			return "collapsed";
-		});
+		setSidebarState("collapsed");
+		preferences.setItem(`ide:${containerId}:sidebar`, "collapsed");
 	}, [containerId, isMobile]);
 
 	useEffect(() => {
@@ -241,7 +211,9 @@ const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
 			}
 			setSelectedFile(path);
 			if (node.type === "file") {
-				openFile(path);
+				void openFile(path).catch((error) =>
+					alertStore.push({ message: error.message, variant: "error" }),
+				);
 			}
 		},
 		[fileTree, openFile, setSelectedFile],
@@ -263,57 +235,18 @@ const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
 				return;
 			}
 			try {
-				await handleFileTreeAction(action, path, selectionType);
+				const affected = tabs.filter((tab) => tab.path === path || tab.path.startsWith(`${path}/`));
+				if ((action === "delete" || action === "rename") && affected.some((tab) => tab.isDirty))
+					throw new Error("Save your edits before renaming or deleting this path.");
+				const removed = await handleFileTreeAction(action, path, selectionType);
+				if (removed) for (const tab of affected) handleCloseTab(tab.id);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "File action failed";
 				alertStore.push({ message, variant: "error" });
 			}
 		},
-		[containerId, handleFileTreeAction, onFileSelect],
+		[containerId, handleFileTreeAction, handleCloseTab, onFileSelect, tabs],
 	);
-
-	const handleSearch = useCallback(async () => {
-		const pattern = searchPattern.trim();
-		if (!pattern) {
-			alertStore.push({ message: "Enter a search pattern before searching.", variant: "warning" });
-			return;
-		}
-		setSearchLoading(true);
-		try {
-			const results = await search({
-				pattern,
-				includeGlobs: searchInclude.trim() || undefined,
-				excludeDirs: searchExclude.trim() || undefined,
-				caseSensitive: searchCaseSensitive,
-			});
-			setSearchResults(results);
-			setSearchPerformed(true);
-		} catch (error) {
-			const message = error instanceof Error ? error.message : "Search failed";
-			alertStore.push({ message, variant: "error" });
-		} finally {
-			setSearchLoading(false);
-		}
-	}, [searchPattern, searchInclude, searchExclude, searchCaseSensitive, search]);
-
-	const handleSearchKey = useCallback(
-		(event: React.KeyboardEvent<HTMLInputElement>) => {
-			if (event.key === "Enter") {
-				event.preventDefault();
-				void handleSearch();
-			}
-		},
-		[handleSearch],
-	);
-
-	const handleClearSearch = () => {
-		setSearchPattern("");
-		setSearchInclude("");
-		setSearchExclude(".git,.venv");
-		setSearchCaseSensitive(false);
-		setSearchResults([]);
-		setSearchPerformed(false);
-	};
 
 	const handleDownloadSelection = useCallback(() => {
 		const fallback = fileTree[0] ?? null;
@@ -331,10 +264,10 @@ const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
 
 	const handleSearchResultClick = useCallback(
 		async (path: string, line?: number) => {
-			await ensurePathVisible(path);
+			void ensurePathVisible(path);
 			const normalizedPath = path.startsWith("/") ? path : `/app/${path}`.replace(/\/{2,}/g, "/");
 			try {
-				await openFile(normalizedPath);
+				if (!(await openFile(normalizedPath))) return;
 				setSelectedFile(normalizedPath);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "Failed to open file";
@@ -342,9 +275,7 @@ const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
 				return;
 			}
 			if (typeof line === "number" && Number.isFinite(line)) {
-				window.dispatchEvent(
-					new CustomEvent("ide:reveal-line", { detail: { path: normalizedPath, line } }),
-				);
+				setReveal({ path: normalizedPath, line });
 			}
 		},
 		[ensurePathVisible, openFile, setSelectedFile],
@@ -361,7 +292,7 @@ const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
 				? trimmed
 				: `/app/${trimmed}`.replace(/\/{2,}/g, "/");
 			try {
-				await openFile(normalized);
+				if (!(await openFile(normalized))) return;
 				setSelectedFile(normalized);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "Failed to open file";
@@ -371,30 +302,12 @@ const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
 		[openFile, setSelectedFile],
 	);
 
-	const hydrateRunConfig = useCallback(async () => {
-		setRunLoading(true);
-		try {
-			const { run, port } = await fetchRunConfig(containerId, fileSystemService);
-			setRunCommand(run);
-			setRunPort(port);
-		} catch (error) {
-			console.error("Failed to load run config", error);
-			setRunCommand(null);
-			setRunPort(null);
-		} finally {
-			setRunLoading(false);
-		}
-	}, [containerId, fileSystemService]);
-
-	useEffect(() => {
-		void hydrateRunConfig();
-	}, [hydrateRunConfig]);
-
-	// Close the embedded browser when switching containers so it re-opens fresh.
-	// biome-ignore lint/correctness/useExhaustiveDependencies: reset-on-container-change
-	useEffect(() => {
-		setBrowserOpen(false);
-	}, [containerId]);
+	const preview = useCallback(() => {
+		setBrowserOpen(true);
+		setBrowserReloadKey((key) => key + 1);
+	}, []);
+	const { runPort, runCommand, runLoading, handleRun, handleSaveActiveFile, hydrateRunConfig } =
+		useProjectRun(containerId, fileSystemService, saveActiveFile, sendToActiveTerminal, preview);
 
 	const loadTemplates = useCallback(async () => {
 		setTemplatesLoading(true);
@@ -432,33 +345,20 @@ const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
 		void loadTemplates();
 	}, [isTemplatesModalOpen, loadTemplates]);
 
+	const cloneRefresh = useRef<number | undefined>(undefined);
+	useEffect(() => () => window.clearTimeout(cloneRefresh.current), []);
 	const handleGithubClone = useCallback(
 		async ({ url, basePath, clean }: { url: string; basePath: string; clean: boolean }) => {
-			const repo = url.trim();
-			if (!repo) {
-				alertStore.push({ message: "Repository URL is required", variant: "warning" });
-				return;
-			}
-			const command = buildCloneCommand(repo, basePath.trim() || "/", clean);
-			const sent = await sendToActiveTerminal(command);
-			if (!sent) {
-				alertStore.push({
-					message: "Open a terminal session before cloning a repository.",
-					variant: "warning",
-				});
-				return;
-			}
-			alertStore.push({
-				message: clean
-					? `Cloning ${repo} into /app (clean destination)...`
-					: `Cloning ${repo} into /app (keeping existing files)...`,
-				variant: "info",
-			});
-			await new Promise((resolve) => setTimeout(resolve, ACTION_DELAYS.cloneRepoWaitMs));
-			await refreshWorkspace();
-			alertStore.push({ message: "Repository cloned successfully.", variant: "success" });
+			const command = buildCloneCommand(url, basePath, clean);
+			if (!(await sendToActiveTerminal(command)))
+				throw new Error("Connect a terminal before cloning a repository.");
+			// Terminal commands have no completion acknowledgement. Refresh once as a convenience.
+			window.clearTimeout(cloneRefresh.current);
+			cloneRefresh.current = window.setTimeout(() => {
+				void refreshWorkspace();
+			}, ACTION_DELAYS.cloneRepoWaitMs);
 		},
-		[refreshWorkspace, sendToActiveTerminal],
+		[sendToActiveTerminal, refreshWorkspace],
 	);
 
 	const activeTabData = useMemo(() => tabs.find((tab) => tab.id === activeTab), [tabs, activeTab]);
@@ -483,86 +383,6 @@ const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
 		}
 		return { path: "/app", type: "folder" as const };
 	}, [selectedFile, selectedNode]);
-
-	const handleSaveActiveFile = useCallback(async () => {
-		const targetTab = activeTabData ?? tabs[tabs.length - 1] ?? null;
-		if (!targetTab) return;
-		try {
-			await saveActiveFile();
-			alertStore.push({
-				message: `File ${targetTab.path} saved.`,
-				variant: "success",
-			});
-		} catch (error) {
-			const message = error instanceof Error ? error.message : "Failed to save file";
-			alertStore.push({ message, variant: "error" });
-		}
-	}, [activeTabData, saveActiveFile, tabs]);
-
-	useEffect(() => {
-		if (!lastOpenedPathKey || typeof window === "undefined") {
-			return;
-		}
-		const path = activeTabData?.path;
-		if (path) {
-			window.localStorage.setItem(lastOpenedPathKey, path);
-			return;
-		}
-		if (tabs.length === 0) {
-			window.localStorage.removeItem(lastOpenedPathKey);
-		}
-	}, [activeTabData?.path, lastOpenedPathKey, tabs.length]);
-
-	useEffect(() => {
-		if (!containerId || !lastOpenedPathKey || typeof window === "undefined") {
-			return;
-		}
-		if (initialFileLoadRef.current === containerId) {
-			return;
-		}
-		initialFileLoadRef.current = containerId;
-		let cancelled = false;
-
-		const normalizeCandidate = (candidate: string | null) => {
-			if (!candidate) return null;
-			const trimmed = candidate.trim();
-			if (!trimmed) return null;
-			return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
-		};
-
-		const loadInitialFile = async () => {
-			const storedPathRaw = window.localStorage.getItem(lastOpenedPathKey);
-			const storedPath = normalizeCandidate(storedPathRaw);
-			const fallbackPath = normalizeCandidate("/app/readme.txt");
-			const candidates = [storedPath, fallbackPath];
-			const tried = new Set<string>();
-
-			for (const candidate of candidates) {
-				if (!candidate || tried.has(candidate)) continue;
-				tried.add(candidate);
-				try {
-					await openFile(candidate);
-					if (cancelled) {
-						return;
-					}
-					setSelectedFile(candidate);
-					window.localStorage.setItem(lastOpenedPathKey, candidate);
-					return;
-				} catch (error) {
-					if (candidate === storedPath) {
-						window.localStorage.removeItem(lastOpenedPathKey);
-					}
-					console.debug("Initial file open failed", error);
-				}
-			}
-		};
-
-		void loadInitialFile();
-
-		return () => {
-			cancelled = true;
-		};
-	}, [containerId, lastOpenedPathKey, openFile, setSelectedFile]);
 
 	const handleUpload = useCallback(
 		async (file: File, destination?: string) => {
@@ -595,43 +415,6 @@ const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
 		[handleUpload],
 	);
 
-	const handleRun = useCallback(async () => {
-		if (!runCommand) {
-			alertStore.push({
-				message: "No run command configured. Edit /app/config.json to set a run script.",
-				variant: "info",
-			});
-			return;
-		}
-
-		setRunLoading(true);
-
-		try {
-			await handleSaveActiveFile();
-		} catch (error) {
-			const message = error instanceof Error ? error.message : "Failed to save file";
-			alertStore.push({ message, variant: "error" });
-		}
-
-		const sent = await sendToActiveTerminal(runCommand);
-		if (!sent) {
-			setRunLoading(false);
-			alertStore.push({
-				message: "Open a terminal session before running the project.",
-				variant: "warning",
-			});
-			return;
-		}
-
-		alertStore.push({ message: `Running "${runCommand}"`, variant: "success" });
-
-		// Open the embedded browser (or reload it if already open): it autodetects
-		// listening ports and polls the app until it's up.
-		setBrowserOpen(true);
-		setBrowserReloadKey((key) => key + 1);
-		setRunLoading(false);
-	}, [handleSaveActiveFile, runCommand, sendToActiveTerminal]);
-
 	useEffect(() => {
 		const keyHandler = (event: KeyboardEvent) => {
 			if (!(event.metaKey || event.ctrlKey)) {
@@ -655,28 +438,17 @@ const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
 	}, [handleRun, handleSaveActiveFile]);
 
 	const toggleSidebar = () => {
-		setSidebarState((prev) => {
-			const next = prev === "open" ? "collapsed" : "open";
-			if (typeof window !== "undefined") {
-				window.localStorage.setItem(`ide:${containerId}:sidebar`, next);
-				window.dispatchEvent(new CustomEvent("terminal-resize", { detail: { target: "sidebar" } }));
-			}
-			if (next === "collapsed") {
-				setShowSearch(false);
-			}
-			return next;
-		});
+		const next = isSidebarCollapsed ? "open" : "collapsed";
+		setSidebarState(next);
+		preferences.setItem(`ide:${containerId}:sidebar`, next);
+		if (next === "collapsed") setShowSearch(false);
+		window.dispatchEvent(new CustomEvent("terminal-resize", { detail: { target: "sidebar" } }));
 	};
-
 	const toggleConsole = () => {
-		setConsoleState((prev) => {
-			const next = prev === "open" ? "collapsed" : "open";
-			if (typeof window !== "undefined") {
-				window.localStorage.setItem(`ide:${containerId}:console`, next);
-				window.dispatchEvent(new CustomEvent("terminal-resize", { detail: { target: "console" } }));
-			}
-			return next;
-		});
+		const next = isTerminalCollapsed ? "open" : "collapsed";
+		setConsoleState(next);
+		preferences.setItem(`ide:${containerId}:console`, next);
+		window.dispatchEvent(new CustomEvent("terminal-resize", { detail: { target: "console" } }));
 	};
 
 	return (
@@ -700,7 +472,11 @@ const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
 						<div className="border-b border-slate-200 px-3 py-2 flex items-center justify-between bg-slate-100 dark:border-gray-800 dark:bg-[#111827]">
 							<div className="flex items-center gap-1 text-slate-500 dark:text-gray-400">
 								<button
-									onClick={refreshTree}
+									onClick={() => {
+										fileSystemService.reconnect();
+										for (const tab of terminalTabs) tab.service?.reconnect();
+										void refreshWorkspace();
+									}}
 									className="p-1 transition-colors hover:text-slate-900 dark:hover:text-white"
 									title="Reload"
 								>
@@ -755,133 +531,11 @@ const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
 							</div>
 						</div>
 
-						{showSearch && (
-							<div className="border-b border-slate-200 bg-slate-100 px-3 py-3 space-y-3 dark:border-gray-800 dark:bg-[#0B1220]">
-								<div className="space-y-2">
-									<input
-										type="text"
-										value={searchPattern}
-										onChange={(event) => setSearchPattern(event.target.value)}
-										onKeyDown={handleSearchKey}
-										placeholder="Search pattern..."
-										className="w-full rounded border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-indigo-500 dark:border-gray-800 dark:bg-[#111827] dark:text-gray-200"
-									/>
-									<div className="flex flex-col gap-2 sm:flex-row">
-										<input
-											type="text"
-											value={searchInclude}
-											onChange={(event) => setSearchInclude(event.target.value)}
-											placeholder="Include globs (comma separated)"
-											className="flex-1 rounded border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-indigo-500 dark:border-gray-800 dark:bg-[#111827] dark:text-gray-200"
-										/>
-										<input
-											type="text"
-											value={searchExclude}
-											onChange={(event) => setSearchExclude(event.target.value)}
-											placeholder="Exclude directories"
-											className="flex-1 rounded border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-indigo-500 dark:border-gray-800 dark:bg-[#111827] dark:text-gray-200"
-										/>
-									</div>
-								</div>
-
-								<div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600 dark:text-gray-400">
-									<label className="inline-flex items-center gap-2">
-										<input
-											type="checkbox"
-											className="h-3.5 w-3.5 rounded border border-slate-400 bg-transparent accent-indigo-500 dark:border-gray-600"
-											checked={searchCaseSensitive}
-											onChange={(event) => setSearchCaseSensitive(event.target.checked)}
-										/>
-										Case sensitive
-									</label>
-									<div className="flex items-center gap-2">
-										<button
-											type="button"
-											onClick={handleClearSearch}
-											className="rounded border border-slate-300 px-3 py-1.5 text-xs uppercase tracking-wide text-slate-600 transition hover:border-slate-400 hover:text-slate-900 dark:border-gray-700 dark:text-gray-300 dark:hover:border-gray-500 dark:hover:text-white"
-										>
-											Clear
-										</button>
-										<button
-											type="button"
-											onClick={() => void handleSearch()}
-											disabled={searchLoading}
-											className="inline-flex items-center gap-2 rounded border border-indigo-500 bg-indigo-500 px-3 py-1.5 text-xs font-semibold uppercase tracking-wide text-white transition hover:bg-indigo-600 disabled:cursor-not-allowed disabled:opacity-60"
-										>
-											{searchLoading ? (
-												<span className="h-3.5 w-3.5 animate-spin rounded-full border border-white/60 border-t-transparent" />
-											) : (
-												"Search"
-											)}
-										</button>
-									</div>
-								</div>
-
-								<div className="max-h-64 overflow-y-auto rounded border border-slate-200 bg-white dark:border-gray-800 dark:bg-[#0B1220]">
-									{searchLoading ? (
-										<div className="flex items-center justify-center gap-2 px-4 py-6 text-xs text-slate-500 dark:text-gray-400">
-											<span className="h-4 w-4 animate-spin rounded-full border border-indigo-400 border-t-transparent" />
-											Searching...
-										</div>
-									) : searchResults.length > 0 ? (
-										<ul className="divide-y divide-slate-200 text-sm text-slate-700 dark:divide-gray-800 dark:text-gray-200">
-											{searchResults.map((result) => {
-												const relativePath = result.path.startsWith("/app/")
-													? result.path.slice(5)
-													: result.path;
-												const firstMatchLine = result.matches[0]?.line ?? undefined;
-												return (
-													<li key={result.path} className="px-3 py-2">
-														<button
-															type="button"
-															onClick={() => {
-																void handleSearchResultClick(result.path, firstMatchLine);
-															}}
-															className="w-full text-left text-slate-700 hover:text-slate-900 dark:text-gray-200 dark:hover:text-white"
-														>
-															<div className="font-mono text-xs uppercase tracking-wide text-indigo-300">
-																{relativePath}
-															</div>
-															<div className="text-[11px] text-slate-500 dark:text-gray-400">
-																{result.matches.length} match
-																{result.matches.length === 1 ? "" : "es"}
-															</div>
-														</button>
-														{result.matches.length > 0 ? (
-															<ul className="mt-2 space-y-1 text-xs text-slate-600 dark:text-gray-300">
-																{result.matches.map((match) => (
-																	<li key={`${result.path}:${match.line}:${match.preview}`}>
-																		<button
-																			type="button"
-																			onClick={() => {
-																				void handleSearchResultClick(result.path, match.line);
-																			}}
-																			className="w-full rounded border border-transparent px-2 py-1 text-left font-mono hover:border-indigo-600 hover:bg-slate-100 hover:text-slate-900 dark:hover:bg-[#111827] dark:hover:text-white"
-																		>
-																			<span className="text-indigo-300">L{match.line}:</span>{" "}
-																			{match.preview || "(no preview)"}
-																		</button>
-																	</li>
-																))}
-															</ul>
-														) : null}
-													</li>
-												);
-											})}
-										</ul>
-									) : searchPerformed ? (
-										<div className="px-4 py-6 text-xs text-slate-600 dark:text-gray-400">
-											No results found.
-										</div>
-									) : (
-										<div className="px-4 py-6 text-xs text-slate-500 dark:text-gray-500">
-											Enter a pattern and run a search to see matching files.
-										</div>
-									)}
-								</div>
-							</div>
-						)}
-
+						<SearchPanel
+							showSearch={showSearch}
+							search={search}
+							handleSearchResultClick={handleSearchResultClick}
+						/>
 						<FileTree
 							fileTree={fileTree}
 							selectedFile={selectedFile}
@@ -930,7 +584,7 @@ const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
 										type="button"
 										className="inline-flex items-center gap-1 md:gap-2 rounded border border-gray-700 px-3 py-1.5 text-xs text-gray-200 transition hover:border-indigo-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
 										onClick={() => void handleSaveActiveFile()}
-										disabled={tabs.length === 0}
+										disabled={!editable}
 										aria-label="Save file"
 									>
 										<FloppyDisk className="h-4 w-4" />
@@ -940,7 +594,9 @@ const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
 										type="button"
 										className="inline-flex items-center gap-1 md:gap-2 rounded bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:bg-indigo-600/60"
 										onClick={() => void handleRun()}
-										disabled={runLoading || !runCommand}
+										disabled={
+											runLoading || (!runCommand && activeTabData?.path !== "/app/config.json")
+										}
 										title={
 											runCommand
 												? `Run "${runCommand}"`
@@ -959,6 +615,9 @@ const IDELayout: React.FC<{ containerId: string; showHeader: boolean }> = ({
 							}
 						/>
 						<Editor
+							key={editable ? activeTab : "loading"}
+							readOnly={!editable}
+							reveal={reveal && activeTabData?.path === reveal.path ? reveal : undefined}
 							content={editorContent}
 							onChange={setEditorContent}
 							theme={theme}
@@ -1054,7 +713,7 @@ const IDE: React.FC = () => {
 		return <MissingContainer showHeader={shouldShowHeader} />;
 	}
 
-	return <IDELayout containerId={rawId} showHeader={shouldShowHeader} />;
+	return <IDELayout key={rawId} containerId={rawId} showHeader={shouldShowHeader} />;
 };
 
 export default IDE;

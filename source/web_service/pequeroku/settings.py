@@ -247,3 +247,11 @@ LOGGING = {
         for app in ("vm_manager", "ai_services", "internal_config", "platform_api")
     },
 }
+
+VM_REQUIRE_SHARED_NODES = os.environ.get(
+    "VM_REQUIRE_SHARED_NODES", ""
+).strip().lower() in {"1", "true", "yes", "on"}
+
+# Headroom applies only to new warm VMs. Existing pools keep their current targets.
+VM_POOL_RESERVE_VCPUS = max(0, int(os.getenv("VM_POOL_RESERVE_VCPUS") or 0))
+VM_POOL_RESERVE_MEMORY_MB = max(0, int(os.getenv("VM_POOL_RESERVE_MEMORY_MB") or 0))

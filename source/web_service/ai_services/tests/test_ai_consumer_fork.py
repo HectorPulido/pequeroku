@@ -93,11 +93,13 @@ def test_fork_conversation_branches_before_edited_message(monkeypatch):
     monkeypatch.setattr(ai_consumers.convo, "list_conversation_ids", lambda c: [1])
     monkeypatch.setattr(ai_consumers.convo, "get_current_id", lambda u, c: 1)
     monkeypatch.setattr(
-        ai_consumers.convo, "read_conversation", lambda c, cid: list(source_memory)
+        ai_consumers.convo,
+        "load_snapshot",
+        lambda c, cid: ai_consumers.convo.Snapshot(list(source_memory), "source"),
     )
     monkeypatch.setattr(ai_consumers.convo, "set_current_id", lambda u, c, cid: None)
 
-    def _fake_write_conversation(c, cid, messages):
+    def _fake_write_conversation(c, cid, messages, *, previous):
         writes[cid] = messages
 
     monkeypatch.setattr(
@@ -207,13 +209,15 @@ def test_fork_conversation_by_ordinal_fallback(monkeypatch):
     monkeypatch.setattr(ai_consumers.convo, "list_conversation_ids", lambda c: [1])
     monkeypatch.setattr(ai_consumers.convo, "get_current_id", lambda u, c: 1)
     monkeypatch.setattr(
-        ai_consumers.convo, "read_conversation", lambda c, cid: list(source_memory)
+        ai_consumers.convo,
+        "load_snapshot",
+        lambda c, cid: ai_consumers.convo.Snapshot(list(source_memory), "source"),
     )
     monkeypatch.setattr(ai_consumers.convo, "set_current_id", lambda u, c, cid: None)
     monkeypatch.setattr(
         ai_consumers.convo,
         "write_conversation",
-        lambda c, cid, messages: writes.__setitem__(cid, messages),
+        lambda c, cid, messages, *, previous: writes.__setitem__(cid, messages),
     )
 
     route = [re_path(r"^ws/ai/(?P<pk>\d+)/$", ai_consumers.AIConsumer.as_asgi())]
@@ -285,13 +289,15 @@ def test_fork_conversation_rejects_non_user_index(monkeypatch):
     monkeypatch.setattr(ai_consumers.convo, "list_conversation_ids", lambda c: [1])
     monkeypatch.setattr(ai_consumers.convo, "get_current_id", lambda u, c: 1)
     monkeypatch.setattr(
-        ai_consumers.convo, "read_conversation", lambda c, cid: list(source_memory)
+        ai_consumers.convo,
+        "load_snapshot",
+        lambda c, cid: ai_consumers.convo.Snapshot(list(source_memory), "source"),
     )
     monkeypatch.setattr(ai_consumers.convo, "set_current_id", lambda u, c, cid: None)
     monkeypatch.setattr(
         ai_consumers.convo,
         "write_conversation",
-        lambda c, cid, messages: writes.__setitem__(cid, messages),
+        lambda c, cid, messages, *, previous: writes.__setitem__(cid, messages),
     )
 
     route = [re_path(r"^ws/ai/(?P<pk>\d+)/$", ai_consumers.AIConsumer.as_asgi())]

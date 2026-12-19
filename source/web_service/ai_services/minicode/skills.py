@@ -23,6 +23,7 @@ from dataclasses import dataclass
 
 from vm_manager.vm_client import VMPaths
 
+from .project import list_manifests, manifest_paths
 from .prompts import SKILLS_PREAMBLE, SKILL_CONTENT_BASEDIR
 
 SKILLS_DIR = "/app/.pequenin/skills"
@@ -43,7 +44,7 @@ class Skill:
     path: str
     base_dir: str  # VM dir for project skills; "" for built-ins
     source: str = "project"  # "project" | "builtin"
-    body: str | None = None  # preloaded body for built-ins (None = read on demand)
+    body: str | None = None  # per-turn content, or None for lazy loading
 
 
 def _parse_frontmatter(text: str) -> tuple[dict, str]:
@@ -134,7 +135,7 @@ def _load_builtin_skills() -> list[Skill]:
     return out
 
 
-def discover_skills(config) -> list[Skill]:
+def discover_skills(config, entries=None) -> list[Skill]:
     """Built-in skills (always) + project skills under ``/app/.pequenin/skills``.
 
     Runs once per turn. Project skills OVERRIDE built-ins of the same name (a
@@ -148,39 +149,32 @@ def discover_skills(config) -> list[Skill]:
     from .tools.vm import client_for_config
 
     client, cid = client_for_config(config)
-    if client is not None:
-        try:
-            entries = client.list_dirs(cid, VMPaths(paths=[SKILLS_DIR], depth=2))
-        except Exception:
-            entries = []
-        if isinstance(entries, list):
-            for e in entries:
-                if not isinstance(e, dict):
-                    continue
-                if e.get("name") != "SKILL.md" or e.get("path_type") != "file":
-                    continue
-                path = str(e.get("path") or "")
-                if not path:
-                    continue
-                base_dir = posixpath.dirname(path)
-                folder = posixpath.basename(base_dir)
-                content = _read(client, cid, path)
-                if content is None:
-                    continue
-                meta, _ = _parse_frontmatter(content)
-                name = (meta.get("name") or "").strip()
-                desc = " ".join((meta.get("description") or "").split())
-                # Validation (opencode rules): name well-formed and == folder name;
-                # description present and bounded. Anything off → skip the skill.
-                if not name or not _NAME_RE.match(name) or len(name) > _MAX_NAME_CHARS:
-                    continue
-                if name != folder:
-                    continue
-                if not desc or len(desc) > _MAX_DESC_CHARS:
-                    continue
-                skills[name] = Skill(
-                    name=name, description=desc, path=path, base_dir=base_dir
-                )
+    if client is None or cid is None:
+        return sorted(skills.values(), key=lambda skill: skill.name)
+    if entries is None:
+        entries = list_manifests(config, SKILLS_DIR)
+    for path in manifest_paths(entries, SKILLS_DIR, "SKILL.md"):
+        content = _read(client, cid, path)
+        if content is None:
+            continue
+        meta, body = _parse_frontmatter(content)
+        name = (meta.get("name") or "").strip()
+        desc = " ".join((meta.get("description") or "").split())
+        base_dir = posixpath.dirname(path)
+        if (
+            name != posixpath.basename(base_dir)
+            or not _NAME_RE.fullmatch(name)
+            or len(name) > _MAX_NAME_CHARS
+        ):
+            continue
+        if desc and len(desc) <= _MAX_DESC_CHARS:
+            skills[name] = Skill(
+                name,
+                desc,
+                path,
+                base_dir,
+                body=(body or content)[: _MAX_BODY_CHARS + 1],
+            )
     return sorted(skills.values(), key=lambda s: s.name)
 
 
@@ -196,7 +190,7 @@ def skills_index_block(skills: list[Skill]) -> str:
     """
     if not skills:
         return ""
-    rows = []
+    rows: list[str] = []
     for s in skills:
         rows.append(
             "  <skill>\n"
@@ -243,28 +237,19 @@ def load_skill_body(config, name: str) -> str:
     from .tools.vm import client_for_config
 
     client, cid = client_for_config(config)
-    if client is None:
+    if client is None or cid is None:
         return "Error: no VM is bound to this session."
-    content = _read(client, cid, skill.path)
-    if content is None:
-        return f"Error: could not read skill '{name}' at {skill.path}."
-    _, body = _parse_frontmatter(content)
-    body = body or content
+    body = skill.body
+    if body is None:
+        content = _read(client, cid, skill.path)
+        if content is None:
+            return f"Error: could not read skill '{name}' at {skill.path}."
+        _, body = _parse_frontmatter(content)
+        body = body or content
     if len(body) > _MAX_BODY_CHARS:
         body = body[:_MAX_BODY_CHARS] + "\n\n[skill truncated]"
 
-    files: list[str] = []
-    try:
-        entries = client.list_dirs(cid, VMPaths(paths=[skill.base_dir], depth=2))
-        if isinstance(entries, list):
-            for e in entries:
-                if isinstance(e, dict) and e.get("path_type") == "file":
-                    p = str(e.get("path") or "")
-                    if p:
-                        files.append(p)
-    except Exception:
-        pass
-    files = sorted(set(files))[:_MAX_FILES_SAMPLED]
+    files = _sample_files(client, cid, skill.base_dir)
     files_block = "\n".join(f"<file>{p}</file>" for p in files)
 
     return (
@@ -275,3 +260,19 @@ def load_skill_body(config, name: str) -> str:
         f"<skill_files>\n{files_block}\n</skill_files>\n"
         f"</skill_content>"
     )
+
+
+def _sample_files(client, cid, directory):
+    files: list[str] = []
+    try:
+        entries = client.list_dirs(cid, VMPaths(paths=[directory], depth=2))
+        if isinstance(entries, list):
+            for e in entries:
+                if isinstance(e, dict) and e.get("path_type") == "file":
+                    p = str(e.get("path") or "")
+                    if p:
+                        files.append(p)
+    except Exception:
+        pass
+    files = sorted(set(files))[:_MAX_FILES_SAMPLED]
+    return files

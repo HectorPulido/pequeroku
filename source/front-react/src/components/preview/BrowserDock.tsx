@@ -1,5 +1,5 @@
 import type React from "react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import ResizablePanel from "@/components/ide/ResizablePanel";
 import { buildBrowserSrc, isBrowserDockMessage } from "@/lib/browserDock";
 
@@ -40,6 +40,7 @@ const BrowserDock: React.FC<BrowserDockProps> = ({
 	minWidth = 280,
 	maxWidth = 760,
 }) => {
+	const browser = useRef<HTMLIFrameElement>(null);
 	const [expanded, setExpanded] = useState(false);
 
 	// A freshly opened dock always starts docked, never fullscreen.
@@ -49,7 +50,12 @@ const BrowserDock: React.FC<BrowserDockProps> = ({
 
 	useEffect(() => {
 		const onMessage = (event: MessageEvent) => {
-			if (event.origin !== window.location.origin) return;
+			if (
+				!browser.current ||
+				event.source !== browser.current.contentWindow ||
+				event.origin !== window.location.origin
+			)
+				return;
 			if (!isBrowserDockMessage(event.data)) return;
 			if (event.data.type === "close") {
 				onClose();
@@ -65,6 +71,7 @@ const BrowserDock: React.FC<BrowserDockProps> = ({
 
 	const frame = (
 		<iframe
+			ref={browser}
 			key={reloadKey}
 			title="Preview browser"
 			src={buildBrowserSrc(containerId, { port })}

@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from django.core.cache import cache
 
+from .errors import APIError
+
 _TTL_SECONDS = 120
 
 
@@ -25,7 +27,21 @@ def lookup(request, namespace: str):
     if not idem_key:
         return None, None
     ck = _cache_key(getattr(request, "auth", None), namespace, idem_key)
-    return ck, cache.get(ck)
+    value = cache.get(ck)
+    if value and value.get("pending"):
+        raise APIError("conflict", "Request in progress or awaiting confirmation")
+    return ck, value
+
+
+def claim(key: str | None, timeout: int = 300) -> None:
+    """Reserve only a validated request. A lost reply must not cause an immediate replay."""
+    if key and not cache.add(key, {"pending": True}, timeout):
+        raise APIError("conflict", "Request already submitted")
+
+
+def release(key: str | None) -> None:
+    if key:
+        cache.delete(key)
 
 
 def store(cache_key: str | None, status_code: int, data) -> None:

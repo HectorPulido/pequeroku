@@ -9,6 +9,8 @@ interface ChatComposerProps {
 	onSubmit: () => void;
 	disabled?: boolean;
 	canSend: boolean;
+	isSending: boolean;
+	onStop?: () => void;
 	placeholder?: string;
 	// Bumping this number focuses the textarea and places the caret at the end —
 	// used after a fork pre-fills the composer with the edited message.
@@ -21,6 +23,8 @@ const ChatComposer: React.FC<ChatComposerProps> = ({
 	onSubmit,
 	disabled = false,
 	canSend,
+	isSending,
+	onStop,
 	placeholder = "Type a message...",
 	focusSignal = 0,
 }) => {
@@ -80,6 +84,7 @@ const ChatComposer: React.FC<ChatComposerProps> = ({
 
 	const handleKeyDown = useCallback(
 		(event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+			if (event.nativeEvent.isComposing) return;
 			if (showMenu) {
 				switch (event.key) {
 					case "ArrowDown":
@@ -166,14 +171,27 @@ const ChatComposer: React.FC<ChatComposerProps> = ({
 					onChange={(event) => handleChange(event.target.value)}
 					onKeyDown={handleKeyDown}
 				/>
-				<button
-					type="submit"
-					disabled={!canSend}
-					aria-label="Send message"
-					className="mb-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:bg-gray-700"
-				>
-					<Send className="h-4 w-4" />
-				</button>
+				{isSending ? (
+					<button
+						type="button"
+						disabled={!onStop}
+						aria-label="Stop response"
+						title="Stop response"
+						onClick={onStop}
+						className="mb-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-white transition hover:bg-indigo-500 disabled:opacity-50"
+					>
+						<span className="h-3 w-3 rounded-sm bg-current" />
+					</button>
+				) : (
+					<button
+						type="submit"
+						disabled={!canSend}
+						aria-label="Send message"
+						className="mb-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:bg-gray-700"
+					>
+						<Send className="h-4 w-4" />
+					</button>
+				)}
 			</form>
 		</div>
 	);

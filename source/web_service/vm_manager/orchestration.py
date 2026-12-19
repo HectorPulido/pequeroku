@@ -19,17 +19,16 @@ from datetime import timedelta
 from django.contrib.auth.models import User
 from django.utils import timezone
 
-from . import pool
+from . import pool, capacity, lifecycle
+from .capacity import NoNodeAvailable as NoNodeAvailable
 from .models import Container, ContainerType, Node, ResourceQuota
-from .vm_client import VMCreate, VMDuplicate, VMServiceClient
+from .vm_client import VMServiceClient
+from .provisioning import provision
+from .usage import usage_by_node
 
 # Default output cap shared by the public API and the MCP server (256 KiB). Keeping
 # it here means exec/runs and the MCP facade truncate identically.
 DEFAULT_OUTPUT_LIMIT = 256 * 1024
-
-
-class NoNodeAvailable(Exception):
-    """No node — not even a best-effort random one — is available to place a VM."""
 
 
 # --- Scheduling -------------------------------------------------------------
@@ -38,28 +37,27 @@ class NoNodeAvailable(Exception):
 def candidate_nodes(heartbeat_ttl_s: int = 60) -> list[Node]:
     """Active, healthy nodes whose heartbeat is recent enough to schedule onto."""
     cutoff = timezone.now() - timedelta(seconds=heartbeat_ttl_s)
-    return list(
-        Node.objects.filter(active=True, healthy=True, heartbeat_at__gte=cutoff)
-    )
+    nodes = Node.objects.filter(
+        active=True, healthy=True, heartbeat_at__gte=cutoff
+    ).order_by("pk")
+    return [n for n in nodes if capacity.policy_allows(n)]
 
 
 def choose_node(
     needed_vcpus: int,
     needed_mem_mb: int,
     heartbeat_ttl_s: int = 3600,
+    needed_disk_gib: int = 0,
 ) -> Node | None:
     """Best node by capacity score, or ``None`` if none can fit the request."""
-    best: Node | None = None
-    best_score = float("-inf")
-    for n in candidate_nodes(heartbeat_ttl_s):
-        free_v, free_m = n.get_free_resources()
-        if free_v < int(needed_vcpus) or free_m < int(needed_mem_mb):
-            continue
-        score = n.get_node_score()
-        if score > best_score:
-            best = n
-            best_score = score
-    return best
+    nodes = candidate_nodes(heartbeat_ttl_s)
+    feasible = (
+        usage
+        for usage in usage_by_node(nodes).values()
+        if usage.fits(int(needed_vcpus), int(needed_mem_mb), needed_disk_gib)
+    )
+    best = max(feasible, key=lambda usage: usage.score(), default=None)
+    return best.node if best else None
 
 
 def get_service_by_node(node: Node) -> VMServiceClient:
@@ -96,11 +94,9 @@ def claim_or_create_container(
 
     Fast path: claim a pre-booted warm-pool VM if one of this type is ready (a
     plain DB re-assignment, no QEMU boot). Otherwise boot one on demand on the
-    best node, falling back to a random node when none has spare capacity.
+    best eligible node. Raises NoNodeAvailable when admission fails.
 
-    Returns ``(container, warning, from_pool)``; ``warning`` is a non-fatal note
-    (best-effort placement) or ``None``. Raises :class:`NoNodeAvailable` when not
-    even a random node exists. ``expires_at`` (optional) marks the container for
+    Returns (container, warning, from_pool). ``expires_at`` (optional) marks the container for
     the TTL reaper; ``None`` means persistent.
 
     ``first_start`` controls the one-time "default" welcome template. The IDE
@@ -114,52 +110,30 @@ def claim_or_create_container(
         ct=ct,
         candidate_nodes=candidate_nodes(heartbeat_ttl_s=3600),
         name=name,
+        expires_at=expires_at,
+        first_start=first_start,
     )
     if claimed is not None:
-        update_fields: list[str] = []
-        if expires_at is not None:
-            claimed.expires_at = expires_at
-            update_fields.append("expires_at")
-        # Warm-pool rows are provisioned with the model default (first_start=True);
-        # clear it here when the caller opts out so a later IDE connect never seeds
-        # (or, pre-fix, wiped) an API-populated workspace.
-        if not first_start and claimed.first_start:
-            claimed.first_start = False
-            update_fields.append("first_start")
-        if update_fields:
-            claimed.save(update_fields=update_fields)
         return claimed, None, True
 
     vcpus = int(ct.vcpus)
     mem_mb = int(ct.memory_mb)
     disk_gib = int(ct.disk_gib)
 
-    node = choose_node(vcpus, mem_mb)
-    warning: str | None = None
-    if not node:
-        node = Node.get_random_node()
-        warning = (
-            "No available nodes with enough capacity; proceeding on best-effort node"
-        )
-    if not node:
+    node = choose_node(vcpus, mem_mb, needed_disk_gib=disk_gib)
+    if node is None:
         raise NoNodeAvailable()
 
-    service = VMServiceClient(node)
-    vm = service.create_vm(VMCreate(vcpus=vcpus, mem_mib=mem_mb, disk_gib=disk_gib))
-    c = Container.objects.create(
-        name=name,
-        user=user,
-        container_id=vm["id"],
-        status="creating",
-        memory_mb=mem_mb,
-        vcpus=vcpus,
-        disk_gib=disk_gib,
+    c = provision(
         node=node,
-        container_type=ct,
+        user=user,
+        ct=ct,
+        client_factory=VMServiceClient,
+        name=name,
         expires_at=expires_at,
         first_start=first_start,
     )
-    return c, warning, False
+    return c, None, False
 
 
 def duplicate_container(
@@ -184,30 +158,16 @@ def duplicate_container(
     if node is None:
         raise NoNodeAvailable()
 
-    ct = source.container_type
-    vcpus = int(ct.vcpus) if ct else int(source.vcpus)
-    mem_mb = int(ct.memory_mb) if ct else int(source.memory_mb)
-    disk_gib = int(ct.disk_gib) if ct else int(source.disk_gib)
-
-    service = VMServiceClient(node)
-    vm = service.duplicate_vm(
-        str(source.container_id),
-        VMDuplicate(vcpus=vcpus, mem_mib=mem_mb, disk_gib=disk_gib, start=True),
-    )
-    c = Container.objects.create(
-        name=name,
-        user=user,
-        container_id=vm["id"],
-        status="creating",
-        memory_mb=mem_mb,
-        vcpus=vcpus,
-        disk_gib=disk_gib,
-        node=node,
-        container_type=ct,
-        # The clone already carries the source's full disk, so skip the
-        # first-connect "default" template that fresh VMs get.
-        first_start=False,
-    )
+    with lifecycle.control(source):
+        c = provision(
+            node=node,
+            user=user,
+            ct=source.container_type,
+            client_factory=VMServiceClient,
+            name=name,
+            source=source,
+            first_start=False,
+        )
     return c, None
 
 

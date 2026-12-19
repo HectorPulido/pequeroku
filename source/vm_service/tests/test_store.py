@@ -220,7 +220,10 @@ def test_all_reconcile_marks_stopped_if_ssh_dead(monkeypatch):
         and "reconciled: ssh port not reachable" in vm_c1.error_reason
     )
 
-    # persisted as well
+    # A second failed probe makes the same observation without persisting it.
+    raw = store.r.get(store._key("c1"))
+    assert isinstance(raw, str)
+    assert json.loads(raw)["state"] == "running"
     reloaded = store.get("c1")
     assert reloaded.state == VMState.stopped
     assert "reconciled: ssh port not reachable" in (reloaded.error_reason or "")
@@ -245,3 +248,92 @@ def test_reconcile_all_counts_only_existing():
     # and not count toward cnt
     cnt = store.reconcile_all()
     assert cnt == 1
+
+
+def test_failed_probe_does_not_replace_newer_boot(monkeypatch):
+    store = RedisStore("redis://dummy/0")
+    vm = _make_vm()
+    vm.ssh_port = 2201
+    store.set_status(vm, VMState.running)
+
+    def late_result(port):
+        vm.ssh_port = 2202
+        store.set_status(vm, VMState.running)
+        return False
+
+    monkeypatch.setattr(store, "_ssh_alive", late_result)
+    assert store.get(vm.id).ssh_port is None
+    monkeypatch.setattr(store, "_ssh_alive", lambda port: True)
+    assert store.get(vm.id).ssh_port == 2202
+    assert store.get(vm.id).booted_at == vm.booted_at
+    old = store._to_dict(vm)
+    del old["booted_at"]
+    assert store._from_dict(old).booted_at == vm.created_at
+
+
+def test_batch_deduplicates_ids_and_bounds_redis_work(monkeypatch):
+    from unittest.mock import Mock
+
+    store = RedisStore("redis://dummy/0")
+    vm = _make_vm("live")
+    vm.ssh_port = 2222
+    store.set_status(vm, VMState.running)
+    store.set_status(_make_vm("off"), VMState.stopped)
+    probe = Mock(return_value=False)
+    monkeypatch.setattr(store, "_ssh_alive", probe)
+    pipelines = Mock(wraps=store.r.pipeline)
+    monkeypatch.setattr(store.r, "pipeline", pipelines)
+    assert store.get_many([]) == {}
+    ids = ["live", "off", "live"] + [str(i) for i in range(99)]
+    records = store.get_many(ids)
+    assert pipelines.call_count == 2
+    assert list(records) == ["live", "off"]
+    assert records["live"].state == VMState.stopped
+    probe.assert_called_once_with(2222)
+    probe.return_value = True
+    assert store.get("live").state == VMState.running
+
+
+def test_batch_keeps_request_order_when_probes_overlap(monkeypatch):
+    from threading import Barrier
+
+    store = RedisStore("redis://dummy/0")
+    barrier = Barrier(2, timeout=3)
+
+    def probe(port):
+        barrier.wait()
+        return port == 2222
+
+    monkeypatch.setattr(store, "_ssh_alive", probe)
+    for port in [2222, 2223]:
+        vm = _make_vm(str(port))
+        vm.ssh_port = port
+        store.set_status(vm, VMState.running)
+    rows = store.get_many(["2223", "2222"])
+    assert [vm.state for vm in rows.values()] == [VMState.stopped, VMState.running]
+
+
+def test_batch_reads_legacy_record_and_rejects_swapped_ids():
+    store = RedisStore("redis://dummy/0")
+    raw = store._to_dict(_make_vm("legacy"))
+    del raw["ssh_ready_at"]
+    pipe = store.r.pipeline()
+    pipe.set(store._key("legacy"), json.dumps(raw))
+    pipe.set(store._key("other"), json.dumps(raw))
+    pipe.execute()
+    assert store.get_many(["legacy"])["legacy"].ssh_ready_at is None
+    with pytest.raises(ValueError):
+        store.get_many(["other"])
+    with pytest.raises(ValueError):
+        store.get("other")
+
+
+def test_corrupt_record_is_not_a_missing_vm_and_does_not_hide_neighbors():
+    store = RedisStore("redis://dummy/0")
+    store.put(_make_vm("ok"))
+    pipe = store.r.pipeline()
+    pipe.set(store._key("broken"), "{}")
+    pipe.execute()
+    with pytest.raises(ValueError):
+        store.get("broken")
+    assert list(store.get_many(["ok", "broken"], skip_invalid=True)) == ["ok"]

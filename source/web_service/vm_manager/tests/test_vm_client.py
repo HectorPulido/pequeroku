@@ -528,3 +528,25 @@ def test_set_healthy_false_marks_unhealthy_on_exception():
     client.set_healthy(False)
     node.refresh_from_db()
     assert node.healthy is False
+
+
+@pytest.mark.django_db
+def test_heartbeat_preserves_concurrent_edits():
+    node = create_node(capacity_vcpus=4)
+    client = VMServiceClient(node, blocking=True)
+    type(node).objects.filter(pk=node.pk).update(capacity_vcpus=8, active=False)
+    client.set_healthy(True)
+    node.refresh_from_db()
+    assert node.capacity_vcpus == 8 and not node.active
+
+
+@pytest.mark.parametrize("status_code", [200, 202, 204])
+def test_empty_delete_reply_requires_no_content_status(status_code):
+    session = FakeSession()
+    session.queue.append(FakeResponse(status_code=status_code, content=b""))
+    client = VMServiceClient(node=create_node(), session=session)
+    if status_code == 204:
+        assert client.delete_vm("example") is None
+    else:
+        with pytest.raises(requests.RequestException):
+            client.delete_vm("example")

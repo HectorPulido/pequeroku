@@ -32,3 +32,8 @@ RUN poetry config virtualenvs.create false \
  && poetry install --no-root --no-interaction --no-ansi
 
 COPY . .
+# Keep source immutable to guests. Even a checkout made with umask 077 must
+# allow the per-VM UID to traverse to and read the SSH ownership helper.
+RUN command -v setpriv && chmod -R go-w /app \
+ && chmod 0711 /app /app/qemu_manager \
+ && chmod 0644 /app/qemu_manager/ssh_peer.py

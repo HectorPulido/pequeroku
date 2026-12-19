@@ -40,9 +40,11 @@ export function usePreviewPorts(containerId: string, configPort: number | null):
 		setSelectedPortState(null);
 	}, [containerId]);
 
+	const version = useRef(0);
 	const rescanPorts = useCallback(async () => {
+		const id = ++version.current;
 		const ports = await fetchListeningPorts(containerId);
-		setDetectedPorts(ports);
+		if (id === version.current) setDetectedPorts(ports);
 		return ports;
 	}, [containerId]);
 
